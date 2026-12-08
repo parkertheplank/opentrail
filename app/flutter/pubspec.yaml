@@ -1,0 +1,31 @@
+name: opentrail
+description: >-
+  OpenTrail — free, privacy-first, offline-first outdoor navigation.
+  Zero telemetry, zero paywalled features, forever.
+publish_to: "none"
+version: 0.1.0
+
+environment:
+  sdk: ^3.5.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  # MapLibre Native rendering (BSD-2-Clause, $0/MAU, no vendor lock-in).
+  # PMTiles reads arrive with the Phase 1 pack format work; the map shell
+  # and style switcher are wired now.
+  maplibre_gl: ^0.22.0
+  path_provider: ^2.1.5
+  http: ^1.2.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
+
+# Phase 1: flutter_rust_bridge wiring to `opentrail-core` (routing, elevation
+# fusion, solar, manifest verification). The bridge codegen is added when the
+# native build lands so CI stays Flutter-only.

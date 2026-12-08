@@ -38,6 +38,7 @@ wrangler.toml.orig
 *.dev.vars
 
 # --- Large geo / map build artifacts (do not commit raw data or tile packs) ---
+pipeline/out/
 *.osm.pbf
 *.pmtiles
 *.otg

@@ -1,0 +1,22 @@
+[package]
+name = "opentrail-core"
+description = "OpenTrail shared spatial & crypto core: trail-graph routing, elevation fusion, solar position, GPX sanitization, signed pack manifests."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+geo = "0.34"
+rstar = "0.14"
+fast_paths = "1.0"
+gpx = "0.10"
+time = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ed25519-dalek = "3"
+sha2 = "0.11"
+hex = "0.4"
+thiserror = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+getrandom = "0.4"
