@@ -1,0 +1,58 @@
+# --- Flutter / Dart ---
+.dart_tool/
+build/
+.flutter-plugins
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+.packages
+pubspec.lock
+ios/Pods/
+android/app/.cxx/
+
+# --- Rust ---
+target/
+
+# --- iOS ---
+*.xcworkspace
+xcuserdata/
+DerivedData/
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# --- Android ---
+*.gradle/
+.gradle/
+local.properties
+*.keystore
+*.jks
+*.p12
+captures/
+.cxx/
+
+# --- Node / Cloudflare ---
+node_modules/
+.wrangler/
+wrangler.toml.orig
+*.dev.vars
+
+# --- Large geo / map build artifacts (do not commit raw data or tile packs) ---
+*.osm.pbf
+*.pmtiles
+*.otg
+*.mbtiles
+*.gpkg
+*.tif
+*.tiff
+
+# --- Secrets & environment ---
+.env
+.env.*
+!.env.example
+
+# --- OS / editor ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
