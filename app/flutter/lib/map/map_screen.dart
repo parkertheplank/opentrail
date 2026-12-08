@@ -69,7 +69,6 @@ class MapScreen extends StatefulWidget {
 }
 
 class _MapScreenState extends State<MapScreen> {
-  MaplibreMapController? _controller;
   int _styleIndex = 0;
 
   static const CameraPosition _kInitialCamera = CameraPosition(
@@ -97,10 +96,9 @@ class _MapScreenState extends State<MapScreen> {
     return Scaffold(
       body: Stack(
         children: [
-          MaplibreMap(
-            styleString: kMapStyles[_styleIndex].styleUrl,
+          MapLibreMap(
+            styleString: kMapStyles[_styleIndex].styleUrl!,
             initialCameraPosition: _kInitialCamera,
-            onMapCreated: (controller) => _controller = controller,
             myLocationEnabled: false,
           ),
           SafeArea(
