@@ -49,6 +49,10 @@ enum Command {
         /// Output `.otg` file.
         #[arg(long)]
         output: PathBuf,
+        /// Drop islands with fewer than this many nodes before writing the
+        /// graph (the largest component is always kept). Off by default.
+        #[arg(long)]
+        prune_islands: Option<usize>,
     },
     /// Build the offline trail catalog SQLite from an OSM PBF extract.
     BuildCatalog {
@@ -128,7 +132,11 @@ enum Command {
 
 fn main() -> ExitCode {
     match Cli::parse().command {
-        Command::BuildOtg { input, output } => cmd_build_otg(&input, &output),
+        Command::BuildOtg {
+            input,
+            output,
+            prune_islands,
+        } => cmd_build_otg(&input, &output, prune_islands),
         Command::BuildCatalog {
             input,
             output,
@@ -161,10 +169,22 @@ fn fail(e: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn cmd_build_otg(input: &Path, output: &Path) -> ExitCode {
+fn cmd_build_otg(input: &Path, output: &Path, prune_islands: Option<usize>) -> ExitCode {
     let graph = match otg_build::build_otg_from_pbf(input) {
         Ok(g) => g,
         Err(e) => return fail(e),
+    };
+    let graph = match prune_islands {
+        Some(min_nodes) => {
+            let pruned = graph.prune_small_islands(min_nodes);
+            println!(
+                "pruned islands: {} -> {} nodes",
+                graph.node_count(),
+                pruned.node_count()
+            );
+            pruned
+        }
+        None => graph,
     };
     println!(
         "trail graph: {} nodes, {} edges, bbox = {}",

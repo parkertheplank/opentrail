@@ -153,7 +153,11 @@ through `route_rtree`; `tags_json` is a JSON object of all relation tags.
 
 `build-otg` keeps ways with `highway` in
 `path|footway|track|bridleway|cycleway|steps|pedestrian|service` and excludes
-`access=private|no`. `sign-manifest` hashes `.pmtiles`/`.otg`/`.sqlite` files
+`access=private|no`. The optional `--prune-islands <min_nodes>` flag drops
+disconnected components with fewer than `min_nodes` nodes before writing the
+graph (the largest component is always kept), which keeps regional packs
+routable across the main trail network instead of littering snap targets on
+tiny fragments. It is off by default. `sign-manifest` hashes `.pmtiles`/`.otg`/`.sqlite` files
 (SHA-256) into the manifest; `verify-manifest` checks the Ed25519 signature.
 Per-file checksum verification against a downloaded pack is a core-crate
 library function (`opentrail_core::manifest::verify_sha256`) used by the app's
@@ -187,7 +191,8 @@ contains a **private Ed25519 signing key** — never commit or share it; only
 ## CLI
 
 ```
-opentrail-pipeline build-otg     --input region.osm.pbf --output region.otg
+opentrail-pipeline build-otg     --input region.osm.pbf --output region.otg \
+                                 [--prune-islands min_nodes]
 opentrail-pipeline inspect-otg   --input region.otg [--from lat,lon --to lat,lon]
 opentrail-pipeline build-catalog --input region.osm.pbf --output catalog.sqlite \
                                  [--min-distance-m 500]
@@ -211,6 +216,12 @@ opentrail-pipeline verify-manifest --manifest out/manifest.json \
   `cargo run -p opentrail-pipeline --example make_mini_osm_pbf -- pipeline/test-fixtures/mini.osm.pbf`.
 - `lands.geojson` (few hundred bytes) — two public-land polygons with the
   default `LAND_PROPERTIES` keys.
+
+The Flutter app bundles `pipeline/rules/us-public-lands-v1.json` as the asset
+`app/flutter/assets/us-public-lands-v1.json`. The two copies must stay byte
+identical; `pipeline/scripts/check_rules_sync.sh` fails when they drift and
+runs as a CI step in the `pipeline` job. After editing the ruleset, copy it
+into `app/flutter/assets/` (the script's error message prints the command).
 
 The `pipeline` CI job runs `build_base.sh` and `build_lands.sh` end-to-end in
 GitHub Actions' Docker on these fixtures, proving the Docker stages work

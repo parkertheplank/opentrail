@@ -150,6 +150,96 @@ fn keygen_sign_verify_round_trip() {
 }
 
 #[test]
+fn build_otg_prune_islands_flag() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../test-fixtures/mini.osm.pbf")
+        .canonicalize()
+        .expect("mini.osm.pbf fixture exists");
+    let dir = unique_tmp("prune");
+    let input = fixture.to_str().unwrap();
+
+    // Plain build, no flag.
+    let plain = dir.join("plain.otg");
+    let (code, stdout, stderr) = run(&[
+        "build-otg",
+        "--input",
+        input,
+        "--output",
+        plain.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "build-otg failed: {stdout}{stderr}");
+    let plain_nodes = parse_node_count(&stdout).expect("plain build prints node count");
+
+    // min_nodes = 2 must keep every component (no island has < 2 nodes).
+    let unpruned = dir.join("unpruned.otg");
+    let (code, stdout, stderr) = run(&[
+        "build-otg",
+        "--input",
+        input,
+        "--output",
+        unpruned.to_str().unwrap(),
+        "--prune-islands",
+        "2",
+    ]);
+    assert_eq!(
+        code, 0,
+        "build-otg --prune-islands 2 failed: {stdout}{stderr}"
+    );
+    assert_eq!(
+        parse_node_count(&stdout).expect("pruned build prints node count"),
+        plain_nodes,
+        "min_nodes=2 must not drop any component"
+    );
+    assert!(stdout.contains("pruned islands"));
+
+    // min_nodes = 100 keeps only the largest component.
+    let pruned = dir.join("pruned.otg");
+    let (code, stdout, stderr) = run(&[
+        "build-otg",
+        "--input",
+        input,
+        "--output",
+        pruned.to_str().unwrap(),
+        "--prune-islands",
+        "100",
+    ]);
+    assert_eq!(
+        code, 0,
+        "build-otg --prune-islands 100 failed: {stdout}{stderr}"
+    );
+    let pruned_nodes = parse_node_count(&stdout).expect("pruned build prints node count");
+    assert!(
+        pruned_nodes < plain_nodes,
+        "min_nodes=100 must drop islands: {pruned_nodes} < {plain_nodes}"
+    );
+    assert!(pruned_nodes > 0, "largest component must survive");
+
+    // The pruned graph still round-trips through inspect-otg.
+    let (code, stdout, stderr) = run(&["inspect-otg", "--input", pruned.to_str().unwrap()]);
+    assert_eq!(code, 0, "inspect of pruned graph failed: {stdout}{stderr}");
+    assert_eq!(
+        parse_node_count(&stdout).expect("inspect prints node count"),
+        pruned_nodes
+    );
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// Extracts the node count from `build-otg` / `inspect-otg` stdout
+/// ("trail graph: N nodes, ..." / "nodes: N").
+fn parse_node_count(stdout: &str) -> Option<u32> {
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("trail graph: ") {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+        if let Some(rest) = line.strip_prefix("nodes: ") {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
+#[test]
 fn inspect_otg_reports_stats_and_routes() {
     let dir = unique_tmp("inspect");
     let otg_path = dir.join("trails.otg");

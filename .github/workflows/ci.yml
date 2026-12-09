@@ -62,6 +62,9 @@ jobs:
             bash -n "$s"
           done
 
+      - name: Check ruleset asset sync (pipeline vs Flutter bundle)
+        run: pipeline/scripts/check_rules_sync.sh
+
       - name: Build base.pmtiles (Planetiler hiking profile)
         run: |
           ./pipeline/scripts/build_base.sh \

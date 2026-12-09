@@ -8,7 +8,10 @@ repository.workspace = true
 
 [dependencies]
 opentrail-core = { path = "../opentrail-core" }
-rusqlite = { version = "0.37", features = ["bundled-sqlcipher-vendored-openssl"] }
+# Unify on rusqlite 0.43 with the pipeline CLI: libsqlite3-sys uses `links = "sqlite3"`,
+# so only one copy/version can exist in the workspace. SQLCipher is a superset of the
+# plain bundled SQLite the CLI needs, so both crates compile against one build.
+rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl"] }
 thiserror = "2"
 
 [dev-dependencies]
