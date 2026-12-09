@@ -95,6 +95,14 @@ fn keygen_sign_verify_round_trip() {
     let key_path = dir.join("opentrail-signing-key");
     let pub_path = dir.join("opentrail-signing-key.pub");
     assert!(key_path.is_file() && pub_path.is_file());
+    // The private key must be created 0600 (never world-readable, even
+    // briefly).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "private key must be 0600 from creation");
+    }
 
     // Fixture pack: build a .otg through the same core path `build-otg` uses.
     let packs_dir = dir.join("packs");

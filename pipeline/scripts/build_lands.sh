@@ -20,7 +20,8 @@
 #   TIPPECANOE_IMAGE  Image to run. Default: opentrail/tippecanoe:2.79.0
 #                     (built locally on first use; point this at any
 #                     Tippecanoe >= 2.x image to skip the build).
-#   TIPPECANOE_REF    Upstream tag to build. Default: 2.79.0.
+#   TIPPECANOE_COMMIT Upstream commit to build (pinned; the Dockerfile also
+#                     pins the debian:bookworm-slim base image by digest).
 #   LAND_PROPERTIES   Comma-separated GeoJSON properties to keep. Default:
 #                     "unit_name,unit_id,agency,type,manager,management_type,ownership_type,gap_status"
 #
@@ -64,7 +65,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TIPPECANOE_IMAGE="${TIPPECANOE_IMAGE:-opentrail/tippecanoe:2.79.0}"
-TIPPECANOE_REF="${TIPPECANOE_REF:-2.79.0}"
+TIPPECANOE_COMMIT="${TIPPECANOE_COMMIT:-68ab8dcc229f95b8b25877697d5e8d66783af503}"
 LAND_PROPERTIES="${LAND_PROPERTIES:-unit_name,unit_id,agency,type,manager,management_type,ownership_type,gap_status}"
 DOCKERFILE="$REPO_ROOT/pipeline/docker/tippecanoe.Dockerfile"
 
@@ -89,9 +90,9 @@ done
 
 # Build the Tippecanoe image once; Docker caches it for later runs.
 if ! docker image inspect "$TIPPECANOE_IMAGE" >/dev/null 2>&1; then
-  echo "== Building Tippecanoe image ($TIPPECANOE_IMAGE, felt/tippecanoe $TIPPECANOE_REF) =="
+  echo "== Building Tippecanoe image ($TIPPECANOE_IMAGE, felt/tippecanoe $TIPPECANOE_COMMIT) =="
   docker build -t "$TIPPECANOE_IMAGE" \
-    --build-arg "TIPPECANOE_REF=$TIPPECANOE_REF" \
+    --build-arg "TIPPECANOE_COMMIT=$TIPPECANOE_COMMIT" \
     -f "$DOCKERFILE" "$(dirname "$DOCKERFILE")"
 fi
 

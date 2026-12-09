@@ -211,7 +211,7 @@ Defaults to the tiny District-of-Columbia extract. Override the region with
 any Geofabrik path:
 
 ```sh
-OSM_REGION=us/rhode-island-latest.osm.pbf ./pipeline/scripts/build_test_region.sh
+OSM_REGION=north-america/us/rhode-island-latest.osm.pbf ./pipeline/scripts/build_test_region.sh
 ```
 
 All artifacts land in `pipeline/out/` (gitignored). `pipeline/out/keys/`

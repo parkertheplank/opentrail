@@ -2,26 +2,28 @@
 # OpenTrail small-region end-to-end pipeline (Phase 0).
 #
 # Stages:
-#   1. Download a small OSM PBF region extract (Geofabrik).
-#   2. Build base.pmtiles vector basemap with Planetiler (Docker).
+#   1. Download a small OSM PBF region extract (Geofabrik) and verify its
+#      published .md5 checksum before using it.
+#   2. Build base.pmtiles vector basemap via build_base.sh (Planetiler in
+#      Docker, hiking profile, digest-pinned image).
 #   3. Build trails.otg trail-snapping graph with the local Rust CLI.
 #   3b. Build catalog.sqlite offline trail catalog with the local Rust CLI.
 #   4. Inspect the trail graph.
 #   5. keygen + sign-manifest + verify-manifest (Ed25519-signed pack manifest).
 #
-# Dependencies: docker, rust/cargo (with this repo's toolchain), curl.
+# Dependencies: docker, rust/cargo (with this repo's toolchain), curl, md5sum.
 #
 # Configuration (env):
 #   OSM_REGION  Geofabrik region path.
-#               Default: us/district-of-columbia-latest.osm.pbf
-#               Other fast options: us/rhode-island-latest.osm.pbf
+#               Default: north-america/us/district-of-columbia-latest.osm.pbf
+#               Other fast options: north-america/us/rhode-island-latest.osm.pbf
 #   OUT_DIR     Output directory. Default: <repo>/pipeline/out (gitignored).
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/pipeline/out}"
-OSM_REGION="${OSM_REGION:-us/district-of-columbia-latest.osm.pbf}"
+OSM_REGION="${OSM_REGION:-north-america/us/district-of-columbia-latest.osm.pbf}"
 
 REGION_URL="https://download.geofabrik.de/${OSM_REGION}"
 REGION_NAME="$(basename "$OSM_REGION" -latest.osm.pbf)"
@@ -38,20 +40,15 @@ echo "== Stage 1: OSM PBF extract ($OSM_REGION) =="
 if [ ! -f "$PBF" ]; then
   echo "downloading $REGION_URL"
   curl -fL --retry 3 -o "$PBF" "$REGION_URL"
+  # Verify the extract against Geofabrik's published .md5 before using it.
+  curl -fL --retry 3 -o "$PBF.md5" "${REGION_URL}.md5"
+  (cd "$OUT_DIR" && md5sum -c "$(basename "$PBF").md5")
 else
-  echo "using cached $PBF"
+  echo "using cached $PBF (already checksum-verified when downloaded)"
 fi
 
 echo "== Stage 2: Planetiler vector basemap -> base.pmtiles =="
-# Runs as the current user/group so artifacts are not root-owned.
-docker run --rm \
-  -u "$(id -u):$(id -g)" \
-  -e "JAVA_TOOL_OPTIONS=-Xmx4g" \
-  -v "$OUT_DIR":/data \
-  ghcr.io/onthegomap/planetiler:latest \
-  --osm-path="/data/$(basename "$PBF")" \
-  --output="/data/$(basename "$PMTILES")" \
-  --min-zoom=0 --max-zoom=12
+"$REPO_ROOT/pipeline/scripts/build_base.sh" --input "$PBF" --output "$PMTILES"
 
 echo "== Stage 3: Rust CLI -> trails.otg =="
 cargo run --release -p opentrail-pipeline -- build-otg \

@@ -333,13 +333,29 @@ fn cmd_keygen(out_dir: &Path) -> ExitCode {
     }
     let private_path = out_dir.join("opentrail-signing-key");
     let public_path = out_dir.join("opentrail-signing-key.pub");
-    if let Err(e) = fs::write(&private_path, hex::encode(key.to_bytes())) {
-        return fail(e);
-    }
+    // Create the private key with mode 0600 from the start — a write-then-
+    // chmod would leave a short world-readable window.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&private_path, fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&private_path);
+        match file {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(hex::encode(key.to_bytes()).as_bytes()) {
+                    return fail(e);
+                }
+            }
+            Err(e) => return fail(e),
+        }
+    }
+    #[cfg(not(unix))]
+    if let Err(e) = fs::write(&private_path, hex::encode(key.to_bytes())) {
+        return fail(e);
     }
     if let Err(e) = fs::write(&public_path, hex::encode(key.verifying_key().to_bytes())) {
         return fail(e);
