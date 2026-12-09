@@ -8,24 +8,30 @@
 //! `opentrail_core::dem::decode_terrarium_rgb`), and streams the tiles into a
 //! PMTiles v3 archive with the [`pmtiles`] crate.
 //!
-//! Tiles are produced and written one at a time; only the source elevation
-//! raster is held in memory (~4 bytes per source cell). Cells missing from the
-//! source (nodata) are encoded as Terrarium nodata `(R,G,B) = (0,0,0)`,
-//! which decodes to -32768.
+//! Tiles are produced and written one at a time. The source GeoTIFF is
+//! decoded **window by window** (TIFF strip or tile), and only a bounded FIFO
+//! cache of decoded windows is held in memory (at most
+//! [`MAX_CACHED_CHUNKS`] windows, 4 bytes per cell) — the full raster is
+//! never materialized as `f64`, and no second full-size copy is made. Cells
+//! missing from the source (nodata) are encoded as Terrarium nodata
+//! `(R,G,B) = (0,0,0)`, which decodes to -32768.
 //!
-//! Sampling is nearest-neighbor in source-cell space, so every tile pixel's
-//! elevation is exactly one source cell value — no resampling error is
-//! introduced, and nodata propagates naturally.
+//! Sampling is nearest-cell in source-cell space, respecting the GeoTIFF
+//! raster type: `PixelIsArea` rasters (the default) use the cell *containing*
+//! the sample point; `PixelIsPoint` rasters use the cell whose *center* is
+//! nearest, so a point raster is not shifted by half a cell.
 //!
-//! Antimeridian-crossing inputs are not supported: the raster must span less
-//! than 360° of longitude and not cross ±180°.
+//! Antimeridian-crossing inputs are not supported and rejected explicitly:
+//! the raster must span less than 360° of longitude and not cross ±180°
+//! (including Web Mercator input east of 180°).
 
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 
 use png::Encoder as PngEncoder;
-use tiff::decoder::{Decoder, DecodingResult};
+use tiff::decoder::{ChunkType, Decoder, DecodingResult};
 use tiff::tags::Tag;
 
 use pmtiles::{Compression, PmTilesWriter, TileCoord, TileId, TileType};
@@ -34,6 +40,10 @@ use pmtiles::{Compression, PmTilesWriter, TileCoord, TileId, TileType};
 const TILE_SIZE: u32 = 256;
 /// Terrarium nodata encoding: (R, G, B) = (0, 0, 0) decodes to -32768 m.
 const TERRARIUM_NODATA: [u8; 3] = [0, 0, 0];
+/// Maximum number of decoded TIFF strips/tiles held in the cache at once.
+/// One cached window costs 4 bytes per cell (f32), so even 512×512 tiles stay
+/// well under 200 MiB; small windows are effectively free.
+const MAX_CACHED_CHUNKS: usize = 64;
 
 /// Raster CRS parsed from the GeoTIFF GeoKeyDirectory.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -48,9 +58,10 @@ pub enum DemCrs {
 #[derive(Debug, Clone, Copy)]
 struct GeoTransform {
     crs: DemCrs,
-    /// X coordinate of the west edge of cell (0, *) (pixel-center convention).
+    /// Model coordinate of raster point (0, 0): the west edge of cell (0, *)
+    /// for `PixelIsArea`, or the center of cell (0, 0) for `PixelIsPoint`.
     x0: f64,
-    /// Y coordinate of the north edge of cell (*, 0).
+    /// Model coordinate of raster point (*, 0) (same convention as `x0`).
     y0: f64,
     /// Cell size along X.
     dx: f64,
@@ -58,24 +69,35 @@ struct GeoTransform {
     dy: f64,
     width: usize,
     height: usize,
+    /// GeoTIFF raster type: false = PixelIsArea (default), true =
+    /// PixelIsPoint.
+    point: bool,
 }
 
 impl GeoTransform {
     /// West edge of the raster (model space).
     fn min_x(&self) -> f64 {
-        self.x0
+        if self.point {
+            self.x0 - self.dx / 2.0
+        } else {
+            self.x0
+        }
     }
     /// East edge of the raster (model space).
     fn max_x(&self) -> f64 {
-        self.x0 + self.dx * self.width as f64
+        self.x0 + self.dx * (self.width as f64 - if self.point { 0.5 } else { 0.0 })
     }
     /// South edge of the raster (model space).
     fn min_y(&self) -> f64 {
-        self.y0 - self.dy * self.height as f64
+        self.y0 - self.dy * (self.height as f64 - if self.point { 0.5 } else { 0.0 })
     }
     /// North edge of the raster (model space).
     fn max_y(&self) -> f64 {
-        self.y0
+        if self.point {
+            self.y0 + self.dy / 2.0
+        } else {
+            self.y0
+        }
     }
 
     /// Maps model X to the fractional cell column containing it.
@@ -86,18 +108,99 @@ impl GeoTransform {
     fn row_at(&self, y: f64) -> f64 {
         (self.y0 - y) / self.dy
     }
+
+    /// Source cell sampled at model coordinate `(x, y)`.
+    ///
+    /// For `PixelIsArea` this is the cell *containing* the point (floor of
+    /// the fractional cell coordinates); for `PixelIsPoint` it is the cell
+    /// whose *center* is nearest (round), so point rasters are not shifted by
+    /// half a cell. Returns `None` when the point is outside the raster.
+    fn sample_cell(&self, x: f64, y: f64) -> Option<(usize, usize)> {
+        let (fx, fy) = (self.col_at(x), self.row_at(y));
+        let (c, r) = if self.point {
+            (fx.round(), fy.round())
+        } else {
+            (fx.floor(), fy.floor())
+        };
+        if c >= 0.0 && r >= 0.0 {
+            let (c, r) = (c as usize, r as usize);
+            if c < self.width && r < self.height {
+                return Some((c, r));
+            }
+        }
+        None
+    }
 }
 
-/// Elevation raster decoded into memory (`row 0` = north edge).
+/// Elevation raster with windowed decoding: the TIFF is read strip by strip
+/// (or tile by tile) and only a bounded FIFO cache of decoded windows is kept
+/// in memory. Cells are `f32` elevations in meters, NaN where nodata/missing.
 struct Raster {
     transform: GeoTransform,
-    /// Elevations in meters, row-major, NaN where nodata/missing.
-    values: Vec<f64>,
+    /// Open decoder over the source file, positioned by `read_chunk`.
+    decoder: Decoder<BufReader<File>>,
+    /// Width/height of one TIFF chunk (strip or tile) in cells.
+    chunk_w: u32,
+    chunk_h: u32,
+    /// Chunks per raster row band (ceil(width / chunk_w)).
+    chunks_across: u32,
+    /// The source nodata sample value, if any.
+    nodata: Option<f64>,
+    /// FIFO cache of decoded chunks, keyed by chunk index: (chunk data
+    /// width, row-major cell values, nodata already normalized to NaN).
+    cache: HashMap<u32, (u32, Vec<f32>)>,
+    order: VecDeque<u32>,
 }
 
 impl Raster {
-    fn cell(&self, col: usize, row: usize) -> f64 {
-        self.values[row * self.transform.width + col]
+    fn chunk_index(&self, col: usize, row: usize) -> u32 {
+        ((row as u32 / self.chunk_h) * self.chunks_across) + (col as u32 / self.chunk_w)
+    }
+
+    fn insert_cached(&mut self, index: u32, width: u32, values: Vec<f32>) {
+        while self.cache.len() >= MAX_CACHED_CHUNKS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.cache.remove(&oldest);
+        }
+        self.cache.insert(index, (width, values));
+        self.order.push_back(index);
+    }
+
+    fn decode_chunk(&mut self, index: u32) -> DemResult<(u32, Vec<f32>)> {
+        let (w, _h) = self.decoder.chunk_data_dimensions(index);
+        let nodata = self.nodata;
+        let mut values: Vec<f32> = match self.decoder.read_chunk(index)? {
+            DecodingResult::F32(v) => v,
+            DecodingResult::F64(v) => v.into_iter().map(|x| x as f32).collect(),
+            DecodingResult::I16(v) => v.into_iter().map(|x| x as f32).collect(),
+            DecodingResult::U16(v) => v.into_iter().map(|x| x as f32).collect(),
+            other => {
+                return Err(format!("unsupported GeoTIFF sample format: {other:?}").into());
+            }
+        };
+        for v in values.iter_mut() {
+            if v.is_nan() || nodata.is_some_and(|nd| f64::from(*v) == nd) {
+                *v = f32::NAN;
+            }
+        }
+        Ok((w, values))
+    }
+
+    /// Elevation (meters) of cell `(col, row)`, decoding its TIFF window on
+    /// cache miss.
+    fn cell(&mut self, col: usize, row: usize) -> DemResult<f64> {
+        let index = self.chunk_index(col, row);
+        if !self.cache.contains_key(&index) {
+            let (w, values) = self.decode_chunk(index)?;
+            self.insert_cached(index, w, values);
+        }
+        let (w, values) = &self.cache[&index];
+        let (cw, ch) = (self.chunk_w as usize, self.chunk_h as usize);
+        let lr = row % ch;
+        let lc = col % cw;
+        Ok(f64::from(values[lr * *w as usize + lc]))
     }
 }
 
@@ -127,7 +230,7 @@ pub fn build_dem(input: &Path, output: &Path, min_zoom: u8, max_zoom: u8) -> Dem
         )
         .into());
     }
-    let raster = read_geotiff(input)?;
+    let mut raster = read_geotiff(input)?;
     let transform = raster.transform;
 
     // Tile range: only tiles whose Web-Mercator extent intersects the raster.
@@ -147,6 +250,16 @@ pub fn build_dem(input: &Path, output: &Path, min_zoom: u8, max_zoom: u8) -> Dem
     };
     if !(lat_min < lat_max && lon_min < lon_max) {
         return Err("raster has inverted or empty bounds".into());
+    }
+    // Longitude must stay inside ±180°: Web Mercator input east of 180° (or
+    // any antimeridian-crossing raster) cannot be tiled without wrapping, so
+    // it is rejected instead of being silently clamped away.
+    if lon_min < -180.0 - 1e-7 || lon_max > 180.0 + 1e-7 {
+        return Err(format!(
+            "raster spans beyond ±180° longitude (lon [{lon_min:.7}, {lon_max:.7}]): \
+             antimeridian-crossing input is not supported"
+        )
+        .into());
     }
 
     // Collect tile coords sorted by TileId so the archive stores tiles in
@@ -202,7 +315,7 @@ pub fn build_dem(input: &Path, output: &Path, min_zoom: u8, max_zoom: u8) -> Dem
             .metadata(metadata)
             .create(file)?;
         for coord in &coords {
-            let tile = render_tile(&raster, coord)?;
+            let tile = render_tile(&mut raster, coord)?;
             writer.add_tile(*coord, &tile)?;
         }
         writer.finalize()?;
@@ -230,7 +343,7 @@ const TERRARIUM_NODATA_DECODE: f64 = -32_768.0;
 /// Reads the elevation raster and geotransform from a GeoTIFF.
 fn read_geotiff(path: &Path) -> DemResult<Raster> {
     let file = File::open(path)?;
-    let mut decoder = Decoder::new(file)?;
+    let mut decoder = Decoder::new(std::io::BufReader::new(file))?;
     let (width, height) = decoder.dimensions()?;
     let width = width as usize;
     let height = height as usize;
@@ -250,6 +363,18 @@ fn read_geotiff(path: &Path) -> DemResult<Raster> {
     if tie.len() < 6 {
         return Err("ModelTiepointTag must have at least 6 values".into());
     }
+    if tie.len() > 6 {
+        // Only the GDAL-style single tiepoint is supported; a grid of
+        // tiepoints (e.g. one per corner) cannot be reduced to an axis-aligned
+        // geotransform here, so it is rejected instead of silently mis-placing
+        // the raster.
+        return Err(format!(
+            "unsupported ModelTiepointTag: {} tiepoints found, only a single \
+             GDAL-style tiepoint (6 values) is supported",
+            tie.len() / 6
+        )
+        .into());
+    }
     // GDAL-style single tiepoint: raster (i=0, j=0) -> model (x0, y0).
     if tie[0] != 0.0 || tie[1] != 0.0 {
         return Err(format!(
@@ -264,9 +389,10 @@ fn read_geotiff(path: &Path) -> DemResult<Raster> {
         return Err("raster must be north-up and axis-aligned with positive pixel scale".into());
     }
 
-    // CRS from the GeoKeyDirectory: key 2048 GeographicTypeGeoKey (4326) or
-    // key 3078 ProjectedCSTypeGeoKey (3857).
-    let crs =
+    // CRS and raster type from the GeoKeyDirectory: key 2048
+    // GeographicTypeGeoKey (4326), key 3078 ProjectedCSTypeGeoKey (3857), and
+    // key 1025 GTRasterTypeGeoKey (1 = PixelIsArea, 2 = PixelIsPoint).
+    let (crs, point) =
         match decoder.find_tag(Tag::GeoKeyDirectoryTag)? {
             Some(v) => {
                 let keys = v.into_u16_vec()?;
@@ -302,37 +428,17 @@ fn read_geotiff(path: &Path) -> DemResult<Raster> {
     if samples != 1 {
         return Err(format!("expected 1 band DEM, found {samples} bands").into());
     }
-    let data = decoder.read_image()?;
-    let values: Vec<f64> = match data {
-        DecodingResult::F32(v) => v.into_iter().map(f64::from).collect(),
-        DecodingResult::F64(v) => v,
-        DecodingResult::I16(v) => v.into_iter().map(f64::from).collect(),
-        DecodingResult::U16(v) => v.into_iter().map(f64::from).collect(),
-        other => {
-            return Err(format!("unsupported GeoTIFF sample format: {other:?}").into());
-        }
-    };
-    if values.len() != width * height {
-        return Err(format!(
-            "raster size mismatch: expected {} cells, decoded {}",
-            width * height,
-            values.len()
-        )
-        .into());
-    }
 
-    // Normalize nodata to NaN.
-    let nodata_f = nodata;
-    let values: Vec<f64> = values
-        .into_iter()
-        .map(|v| {
-            if v.is_nan() || nodata_f.is_some_and(|nd| v == nd) {
-                f64::NAN
-            } else {
-                v
-            }
-        })
-        .collect();
+    // Chunk (strip/tile) geometry for windowed decoding.
+    let (chunk_w, chunk_h) = decoder.chunk_dimensions();
+    let chunk_count = match decoder.get_chunk_type() {
+        ChunkType::Strip => decoder.strip_count()?,
+        ChunkType::Tile => decoder.tile_count()?,
+    };
+    if chunk_count == 0 || chunk_w == 0 || chunk_h == 0 {
+        return Err("GeoTIFF has no decodable strips/tiles".into());
+    }
+    let chunks_across = (width as u32).div_ceil(chunk_w);
 
     Ok(Raster {
         transform: GeoTransform {
@@ -343,21 +449,31 @@ fn read_geotiff(path: &Path) -> DemResult<Raster> {
             dy,
             width,
             height,
+            point,
         },
-        values,
+        decoder,
+        chunk_w,
+        chunk_h,
+        chunks_across,
+        nodata,
+        cache: HashMap::new(),
+        order: VecDeque::new(),
     })
 }
 
-/// Parses a GeoKeyDirectoryTag value into the supported CRS.
+/// Parses a GeoKeyDirectoryTag value into the supported CRS and raster type.
 ///
 /// Layout: `[header 4 x u16, (keyId, tiffTagLocation, count, valueOffset) x n]`.
-fn crs_from_geo_keys(keys: &[u16]) -> DemResult<DemCrs> {
+/// Returns `(crs, point)` where `point` is true for a `PixelIsPoint` raster
+/// (GTRasterTypeGeoKey 2) and false for `PixelIsArea` (1, the default).
+fn crs_from_geo_keys(keys: &[u16]) -> DemResult<(DemCrs, bool)> {
     if keys.len() < 4 {
         return Err("GeoKeyDirectoryTag too short".into());
     }
     let num_keys = keys[3] as usize;
     let mut geographic: Option<u16> = None;
     let mut projected: Option<u16> = None;
+    let mut raster_type: Option<u16> = None;
     for i in 0..num_keys {
         let base = 4 + i * 4;
         if base + 3 >= keys.len() {
@@ -366,14 +482,26 @@ fn crs_from_geo_keys(keys: &[u16]) -> DemResult<DemCrs> {
         let (key_id, _loc, _count, value) =
             (keys[base], keys[base + 1], keys[base + 2], keys[base + 3]);
         match key_id {
+            1025 => raster_type = Some(value),
             2048 => geographic = Some(value),
             3078 => projected = Some(value),
             _ => {}
         }
     }
+    // GTRasterTypeGeoKey: 1 = PixelIsArea (default), 2 = PixelIsPoint.
+    let point = match raster_type {
+        None | Some(1) => false,
+        Some(2) => true,
+        Some(other) => {
+            return Err(format!(
+            "unsupported GTRasterTypeGeoKey {other}: expected 1 (PixelIsArea) or 2 (PixelIsPoint)"
+        )
+            .into())
+        }
+    };
     match (geographic, projected) {
-        (_, Some(3857)) | (Some(3857), _) => Ok(DemCrs::WebMercator),
-        (Some(4326), _) => Ok(DemCrs::Wgs84),
+        (_, Some(3857)) | (Some(3857), _) => Ok((DemCrs::WebMercator, point)),
+        (Some(4326), _) => Ok((DemCrs::Wgs84, point)),
         _ => Err(format!(
             "unsupported CRS (GeographicTypeGeoKey={geographic:?}, ProjectedCSTypeGeoKey={projected:?}): \
              input must be a single-CRS raster in EPSG:4326 or EPSG:3857"
@@ -383,14 +511,14 @@ fn crs_from_geo_keys(keys: &[u16]) -> DemResult<DemCrs> {
 }
 
 /// Renders one Web-Mercator XYZ tile into Terrarium PNG bytes.
-fn render_tile(raster: &Raster, coord: &TileCoord) -> DemResult<Vec<u8>> {
+fn render_tile(raster: &mut Raster, coord: &TileCoord) -> DemResult<Vec<u8>> {
     let (z, x, y) = (coord.z(), coord.x(), coord.y());
     let n = 1u32 << z;
     // Tile bounds in lon/lat degrees.
     let lon_min = x as f64 / n as f64 * 360.0 - 180.0;
     let lon_max = (x + 1) as f64 / n as f64 * 360.0 - 180.0;
 
-    let transform = &raster.transform;
+    let transform = raster.transform;
     let mut buf = Vec::with_capacity((TILE_SIZE * TILE_SIZE * 3) as usize);
 
     for py in 0..TILE_SIZE {
@@ -399,25 +527,15 @@ fn render_tile(raster: &Raster, coord: &TileCoord) -> DemResult<Vec<u8>> {
         let lat = tile_y_to_lat(frac_y);
         for px in 0..TILE_SIZE {
             let lon = lon_min + (px as f64 + 0.5) / TILE_SIZE as f64 * (lon_max - lon_min);
-            // Map to a source cell by CRS.
-            let (col, row) = match transform.crs {
-                DemCrs::Wgs84 => (transform.col_at(lon), transform.row_at(lat)),
-                DemCrs::WebMercator => {
-                    let mx = lon_to_merc_x(lon);
-                    let my = lat_to_merc_y(lat);
-                    (transform.col_at(mx), transform.row_at(my))
-                }
+            // Map to a source cell by CRS (nearest cell, honoring the
+            // PixelIsArea/PixelIsPoint raster type).
+            let (mx, my) = match transform.crs {
+                DemCrs::Wgs84 => (lon, lat),
+                DemCrs::WebMercator => (lon_to_merc_x(lon), lat_to_merc_y(lat)),
             };
-            let elev = if col >= 0.0 && row >= 0.0 {
-                let col_i = col as usize;
-                let row_i = row as usize;
-                if col_i < transform.width && row_i < transform.height {
-                    raster.cell(col_i, row_i)
-                } else {
-                    f64::NAN
-                }
-            } else {
-                f64::NAN
+            let elev = match transform.sample_cell(mx, my) {
+                Some((col, row)) => raster.cell(col, row)?,
+                None => f64::NAN,
             };
             let rgb = encode_terrarium(elev);
             buf.extend_from_slice(&rgb);

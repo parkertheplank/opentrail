@@ -820,7 +820,10 @@ use tiff::tags::Tag;
 /// Writes a small synthetic single-band float32 GeoTIFF covering
 /// lat [44.99, 45.00] x lon [10.00, 10.01] (32x32 cells, 0.01°/32 each) with
 /// elevation = 100 + row meters (row 0 = north edge).
-fn fixture_geotiff(path: &std::path::Path) {
+///
+/// `raster_type` is the GTRasterTypeGeoKey value: 1 = PixelIsArea (default),
+/// 2 = PixelIsPoint.
+fn fixture_geotiff(path: &std::path::Path, raster_type: u16) {
     use tiff::encoder::TiffEncoder;
 
     const CELLS: u32 = 32;
@@ -850,9 +853,22 @@ fn fixture_geotiff(path: &std::path::Path) {
         .unwrap();
     // GeoKeyDirectoryTag: [version, revision, minor, numKeys, (key, loc, cnt, val)*]
     let keys: [u16; 16] = [
-        1, 1, 0, 3, 1024, 0, 1, 2, // GTModelTypeGeoKey = 2 (geographic)
-        1025, 0, 1, 1, // GTRasterTypeGeoKey = 1 (pixel is area)
-        2048, 0, 1, 4326, // GeographicTypeGeoKey = EPSG:4326
+        1,
+        1,
+        0,
+        3,
+        1024,
+        0,
+        1,
+        2, // GTModelTypeGeoKey = 2 (geographic)
+        1025,
+        0,
+        1,
+        raster_type, // GTRasterTypeGeoKey (1 = area, 2 = point)
+        2048,
+        0,
+        1,
+        4326, // GeographicTypeGeoKey = EPSG:4326
     ];
     img.write_tag(Tag::GeoKeyDirectoryTag, keys).unwrap();
     let offset = img.write_data(&data[..]).unwrap();
@@ -876,7 +892,7 @@ fn lat_of_y_frac(frac: f64) -> f64 {
 fn build_dem_round_trip_and_nodata() {
     let dir = unique_tmp("dem");
     let tif = dir.join("fixture.tif");
-    fixture_geotiff(&tif);
+    fixture_geotiff(&tif, 1);
 
     let pmtiles_path = dir.join("dem.pmtiles");
     let (code, stdout, stderr) = run(&[
@@ -983,6 +999,170 @@ fn build_dem_round_trip_and_nodata() {
     assert_eq!(
         t0_pixel, -32_768.0,
         "z0 tile pixel centers are all outside the tiny raster"
+    );
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn build_dem_pixel_is_point_sampling() {
+    let dir = unique_tmp("dem-point");
+    let tif = dir.join("fixture-point.tif");
+    // Same grid as `fixture_geotiff`, but tagged PixelIsPoint: the tiepoint
+    // maps raster (0,0) to the *center* of cell (0,0).
+    fixture_geotiff(&tif, 2);
+
+    let pmtiles_path = dir.join("dem.pmtiles");
+    let (code, stdout, stderr) = run(&[
+        "build-dem",
+        "--input",
+        tif.to_str().unwrap(),
+        "--output",
+        pmtiles_path.to_str().unwrap(),
+        "--min-zoom",
+        "0",
+        "--max-zoom",
+        "12",
+    ]);
+    assert_eq!(code, 0, "build-dem (PixelIsPoint) failed: {stdout}{stderr}");
+
+    let reader = pmtiles::PmTilesReader::new_with_path(&pmtiles_path).unwrap();
+    let coord = TileCoord::new(12, 2161, 1473).unwrap();
+    let tile = reader
+        .get_tile(coord)
+        .unwrap()
+        .expect("z12 tile must exist");
+    let decoder = png::Decoder::new(Cursor::new(&tile[..]));
+    let mut png_reader = decoder.read_info().unwrap();
+    let mut buf = vec![0u8; png_reader.output_buffer_size().unwrap()];
+    png_reader.next_frame(&mut buf).unwrap();
+    let pixel = |px: u32, py: u32| -> f64 {
+        let i = ((py * 256 + px) * 3) as usize;
+        opentrail_core::dem::decode_terrarium_rgb(buf[i], buf[i + 1], buf[i + 2])
+    };
+
+    let n = 4096.0f64;
+    let step = 0.01 / 32.0;
+    // Fractional source cell for a tile pixel under each raster type.
+    let cell_frac = |px: u32, py: u32| -> (f64, f64) {
+        let lon = (2161.0 + (px as f64 + 0.5) / 256.0) / n * 360.0 - 180.0;
+        let lat = lat_of_y_frac((1473.0 + (py as f64 + 0.5) / 256.0) / n);
+        ((lon - 10.0) / step, (45.0 - lat) / step)
+    };
+
+    // Find a pixel whose nearest center cell (round) differs from the
+    // containing cell (floor) along either axis — the exact case the review
+    // flagged for PixelIsPoint rasters.
+    let mut found = None;
+    'outer: for py in 0..256u32 {
+        for px in 0..256u32 {
+            let (fx, fy) = cell_frac(px, py);
+            let in_area = (0.0..32.0).contains(&fx) && (0.0..32.0).contains(&fy);
+            if !in_area {
+                continue;
+            }
+            let (_c_area, r_area) = (fx.floor(), fy.floor());
+            let (c_point, r_point) = (fx.round(), fy.round());
+            if (r_area != r_point)
+                && c_point >= 0.0
+                && r_point >= 0.0
+                && c_point < 32.0
+                && r_point < 32.0
+            {
+                found = Some((px, py, 100.0 + r_point, 100.0 + r_area));
+                break 'outer;
+            }
+        }
+    }
+    let Some((px, py, expected_point, expected_area)) = found else {
+        panic!("no tile pixel distinguishes PixelIsPoint from PixelIsArea sampling");
+    };
+    // The pixel decodes to the nearest cell *center* value.
+    assert_eq!(
+        pixel(px, py),
+        expected_point,
+        "PixelIsPoint must sample the nearest cell center"
+    );
+    // ...and not the containing-cell value the old (area) sampling would use.
+    assert_ne!(pixel(px, py), expected_area);
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn build_dem_rejects_out_of_range_longitude() {
+    // Writes a single-band float32 GeoTIFF in EPSG:3857 with its west edge at
+    // `x0` meters (Web Mercator) and 32x32 cells of 30 m.
+    let fixture_mercator = |path: &std::path::Path, x0: f64| {
+        use tiff::encoder::TiffEncoder;
+
+        const CELLS: u32 = 32;
+        let file = fs::File::create(path).unwrap();
+        let mut enc = TiffEncoder::new(file).unwrap();
+        let mut data = Vec::with_capacity((CELLS * CELLS) as usize);
+        for row in 0..CELLS {
+            for _col in 0..CELLS {
+                data.push(100.0f32 + row as f32);
+            }
+        }
+        let mut img = enc.image_directory().unwrap();
+        img.write_tag(Tag::ImageWidth, CELLS).unwrap();
+        img.write_tag(Tag::ImageLength, CELLS).unwrap();
+        img.write_tag(Tag::BitsPerSample, [32u16]).unwrap();
+        img.write_tag(Tag::SampleFormat, [3u16]).unwrap();
+        img.write_tag(Tag::Compression, 1u16).unwrap();
+        img.write_tag(Tag::PhotometricInterpretation, 1u16).unwrap();
+        img.write_tag(Tag::RowsPerStrip, CELLS).unwrap();
+        img.write_tag(Tag::ModelPixelScaleTag, [30.0f64, 30.0, 0.0])
+            .unwrap();
+        img.write_tag(Tag::ModelTiepointTag, [0.0, 0.0, 0.0, x0, 0.0, 0.0f64])
+            .unwrap();
+        let keys: [u16; 16] = [
+            1, 1, 0, 3, 1024, 0, 1, 1, // GTModelTypeGeoKey = 1 (projected)
+            1025, 0, 1, 1, // GTRasterTypeGeoKey = 1 (pixel is area)
+            3078, 0, 1, 3857, // ProjectedCSTypeGeoKey = EPSG:3857
+        ];
+        img.write_tag(Tag::GeoKeyDirectoryTag, keys).unwrap();
+        let offset = img.write_data(&data[..]).unwrap();
+        img.write_tag(Tag::StripOffsets, [offset as u32]).unwrap();
+        img.write_tag(Tag::StripByteCounts, [(data.len() * 4) as u32])
+            .unwrap();
+        img.finish().unwrap();
+    };
+
+    let dir = unique_tmp("dem-lonrange");
+    // merc_x(180°) = 20037508.34...: an east edge beyond it wraps around the
+    // globe and must be rejected, not silently clamped away.
+    let tif_east = dir.join("fixture-east-merc.tif");
+    fixture_mercator(&tif_east, 20_040_000.0);
+    let pmtiles_path = dir.join("dem-east.pmtiles");
+    let (code, _stdout, stderr) = run(&[
+        "build-dem",
+        "--input",
+        tif_east.to_str().unwrap(),
+        "--output",
+        pmtiles_path.to_str().unwrap(),
+    ]);
+    assert_ne!(code, 0, "east-of-180° input must be rejected");
+    assert!(
+        stderr.contains("180"),
+        "error should mention the longitude range: {stderr}"
+    );
+
+    // The same raster inside the range builds fine.
+    let tif_ok = dir.join("fixture-ok-merc.tif");
+    fixture_mercator(&tif_ok, 1_600_000.0);
+    let pmtiles_path = dir.join("dem-ok.pmtiles");
+    let (code, stdout, stderr) = run(&[
+        "build-dem",
+        "--input",
+        tif_ok.to_str().unwrap(),
+        "--output",
+        pmtiles_path.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        code, 0,
+        "in-range mercator fixture rejected: {stdout}{stderr}"
     );
 
     fs::remove_dir_all(&dir).ok();

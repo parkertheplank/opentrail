@@ -97,8 +97,12 @@ Constraints on the input raster:
 
 - **Single CRS, EPSG:4326 or EPSG:3857** (checked via the GeoTIFF
   `GeoKeyDirectory`); anything else is rejected.
-- North-up, axis-aligned (GDAL-style `ModelTiepoint` + `ModelPixelScale`).
-- **No antimeridian crossing** — the raster must not span ±180°.
+- North-up, axis-aligned (GDAL-style single `ModelTiepoint` +
+  `ModelPixelScale`; a grid of multiple tiepoints is rejected). Both
+  `PixelIsArea` and `PixelIsPoint` rasters are supported (`GTRasterTypeGeoKey`
+  1 or 2) — point rasters are sampled at the nearest cell center.
+- **No antimeridian crossing** — the raster must not span ±180°; this is
+  rejected explicitly (including Web Mercator input east of 180°).
 - USGS 3DEP (US) and Copernicus GLO-30 (global) GeoTIFFs both work.
 
 Implementation: pure Rust — the [`tiff`](https://crates.io/crates/tiff) crate
@@ -106,9 +110,11 @@ reads the raster (GeoTIFF tags are first-class tags there; the alternative
 `geotiff` crate is unmaintained since 2022 and hides the raw tags), the
 [`png`](https://crates.io/crates/png) crate encodes tiles, and the
 [`pmtiles`](https://crates.io/crates/pmtiles) crate writes the PMTiles v3
-archive. Tiles are rendered and written **one at a time** (streaming), so
-memory is dominated by the source raster itself (~4 bytes per cell) rather
-than the tile pyramid.
+archive. Tiles are rendered and written **one at a time** (streaming), and the
+GeoTIFF source is decoded **window by window** (strip or tile): only a bounded
+FIFO cache of decoded windows is held in memory (at most 64 windows, 4 bytes
+per cell) — the full raster is never materialized, so peak memory is a few
+windows plus the current output tile rather than the whole raster.
 
 ### Stage 5 — trail catalog (`catalog.sqlite`)
 
