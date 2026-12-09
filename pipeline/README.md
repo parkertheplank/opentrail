@@ -59,9 +59,16 @@ Accepts GeoJSON or shapefile inputs (PAD-US; BLM Surface Management Agency when
 supplied) and produces one vector layer named **`public-lands`** whose features
 carry the agency/type, unit name, and source unit id used by the app's
 tap-to-inspect panel. Properties kept are controlled by `LAND_PROPERTIES`
-(default: `unit_name,unit_id,agency,type,manager,management_type,ownership_type,gap_status`;
-set the raw PAD-US field names — `Unit_Nm,P_ID,Mang_Nm,Mang_Typ,Own_Nm,Own_Typ,GAP_Sts`
-— when feeding unprocessed PAD-US GeoJSON).
+(default: `unit_name,unit_id,agency,type,manager,management_type,ownership_type,gap_status`).
+
+The app (`app/flutter/lib/lands/land_regulations.dart`) reads agency ids from
+`agency`/`agency_id`/`type`/`mgrs_type`/`own_type` and the unit name from
+`unit_name`/`unit`/`name`/`park_name`/`forest_name`. Tippecanoe cannot rename
+properties, so raw PAD-US GeoJSON must be renamed to those names first —
+`build_lands.sh`'s header documents the PAD-US column mapping
+(`Unit_Nm`→`unit_name`, `Mang_Typ`→`mgrs_type`, `Mang_Nm`→`agency` with values
+normalized to ruleset agency ids, `Own_Typ`→`own_type`, `GAP_Sts`→`gap_status`)
+and gives a ready-to-use `jq` rename filter.
 
 Zoom 0–12 tippecanoe settings, and why:
 
@@ -97,8 +104,12 @@ Constraints on the input raster:
 
 - **Single CRS, EPSG:4326 or EPSG:3857** (checked via the GeoTIFF
   `GeoKeyDirectory`); anything else is rejected.
-- North-up, axis-aligned (GDAL-style `ModelTiepoint` + `ModelPixelScale`).
-- **No antimeridian crossing** — the raster must not span ±180°.
+- North-up, axis-aligned (GDAL-style single `ModelTiepoint` +
+  `ModelPixelScale`; a grid of multiple tiepoints is rejected). Both
+  `PixelIsArea` and `PixelIsPoint` rasters are supported (`GTRasterTypeGeoKey`
+  1 or 2) — point rasters are sampled at the nearest cell center.
+- **No antimeridian crossing** — the raster must not span ±180°; this is
+  rejected explicitly (including Web Mercator input east of 180°).
 - USGS 3DEP (US) and Copernicus GLO-30 (global) GeoTIFFs both work.
 
 Implementation: pure Rust — the [`tiff`](https://crates.io/crates/tiff) crate
@@ -106,9 +117,11 @@ reads the raster (GeoTIFF tags are first-class tags there; the alternative
 `geotiff` crate is unmaintained since 2022 and hides the raw tags), the
 [`png`](https://crates.io/crates/png) crate encodes tiles, and the
 [`pmtiles`](https://crates.io/crates/pmtiles) crate writes the PMTiles v3
-archive. Tiles are rendered and written **one at a time** (streaming), so
-memory is dominated by the source raster itself (~4 bytes per cell) rather
-than the tile pyramid.
+archive. Tiles are rendered and written **one at a time** (streaming), and the
+GeoTIFF source is decoded **window by window** (strip or tile): only a bounded
+FIFO cache of decoded windows is held in memory (at most 64 windows, 4 bytes
+per cell) — the full raster is never materialized, so peak memory is a few
+windows plus the current output tile rather than the whole raster.
 
 ### Stage 5 — trail catalog (`catalog.sqlite`)
 
@@ -117,25 +130,34 @@ opentrail-pipeline build-catalog \
   --input region.osm.pbf --output out/catalog.sqlite [--min-distance-m 500]
 ```
 
-Extracts every OSM hiking route relation (`route=hiking|footway|walking`),
-assembles its member ways into one continuous line (relations whose ways do
-not form a single line are skipped and counted in the output), computes the
-haversine length with the [`geo`](https://crates.io/crates/geo) crate, and
-writes the SQLite database with [`rusqlite`](https://crates.io/crates/rusqlite)
-(bundled SQLite, R-Tree enabled). The database is written to a temp file and
-renamed atomically on success; everything runs in one transaction, followed by
-`VACUUM`.
+Extracts every OSM hiking route relation (`route=hiking|footway|walking`) and
+treats its member ways as an **undirected graph** joined at shared nodes.
+Ways missing from the extract are simply absent (the route is not rejected as
+a whole), and a way with a node that has no coordinates is split at that
+node. The graph is split at every node whose degree is not 2, so the result
+is a set of non-branching polylines — a route with alternates or side trails
+yields several rows that share one `osm_id`, ordered longest first
+(`segment_no` 0 = longest, then 1, 2, ...; `is_loop` is per polyline).
+Relation members that are themselves hiking route relations (super-routes)
+are resolved recursively, up to a bounded nesting depth. Polylines shorter
+than `--min-distance-m` are dropped (counted per polyline). The haversine
+length uses the [`geo`](https://crates.io/crates/geo) crate; the database is
+written with [`rusqlite`](https://crates.io/crates/rusqlite) (bundled SQLite,
+R-Tree enabled) to a temp file and renamed atomically on success; everything
+runs in one transaction, followed by `VACUUM`.
 
 **Schema contract** (the Flutter app is written against this — do not change
 without bumping `meta.schema_version`):
 
 ```sql
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
--- rows: ('schema_version', '1'), ('built_at', RFC 3339), ('source', input path)
+-- rows: ('schema_version', '2'), ('built_at', RFC 3339), ('source', input path)
 
 CREATE TABLE routes (
   id INTEGER PRIMARY KEY,
-  osm_id INTEGER NOT NULL, name TEXT, ref TEXT,
+  osm_id INTEGER NOT NULL,
+  segment_no INTEGER NOT NULL,   -- 0 for the longest polyline of a route
+  name TEXT, ref TEXT,
   distance_m REAL NOT NULL, is_loop INTEGER NOT NULL,
   min_lat REAL NOT NULL, max_lat REAL NOT NULL, min_lon REAL NOT NULL, max_lon REAL NOT NULL,
   tags_json TEXT NOT NULL,
@@ -148,6 +170,14 @@ CREATE VIRTUAL TABLE route_rtree USING rtree(id, min_lat, max_lat, min_lon, max_
 `geometry` is little-endian: a `u32` point count followed by that many
 `f64 lat, f64 lon` pairs (8-byte little-endian each). Bounding-box queries go
 through `route_rtree`; `tags_json` is a JSON object of all relation tags.
+
+**Antimeridian**: a polyline that crosses ±180° is stored with its true
+wrapped bounds in `routes`, where `min_lon > max_lon` signals the crossing.
+Its `route_rtree` row spans the full longitude range
+`(-180, 180)` at its latitude band so bounding-box queries from either side
+still find it — SQLite R-tree rows have a unique `id` and cannot represent a
+wrapped longitude span directly, and the app joins `routes.id =
+route_rtree.id`.
 
 ### Stage 6 — trail-snapping graph (`.otg`)
 
@@ -181,7 +211,7 @@ Defaults to the tiny District-of-Columbia extract. Override the region with
 any Geofabrik path:
 
 ```sh
-OSM_REGION=us/rhode-island-latest.osm.pbf ./pipeline/scripts/build_test_region.sh
+OSM_REGION=north-america/us/rhode-island-latest.osm.pbf ./pipeline/scripts/build_test_region.sh
 ```
 
 All artifacts land in `pipeline/out/` (gitignored). `pipeline/out/keys/`

@@ -20,18 +20,52 @@
 #   TIPPECANOE_IMAGE  Image to run. Default: opentrail/tippecanoe:2.79.0
 #                     (built locally on first use; point this at any
 #                     Tippecanoe >= 2.x image to skip the build).
-#   TIPPECANOE_REF    Upstream tag to build. Default: 2.79.0.
+#   TIPPECANOE_COMMIT Upstream commit to build (pinned; the Dockerfile also
+#                     pins the debian:bookworm-slim base image by digest).
 #   LAND_PROPERTIES   Comma-separated GeoJSON properties to keep. Default:
 #                     "unit_name,unit_id,agency,type,manager,management_type,ownership_type,gap_status"
-#                     For raw PAD-US GeoJSON, override with the upstream field
-#                     names, e.g.
-#                     "Unit_Nm,P_ID,Mang_Nm,Mang_Typ,Own_Nm,Own_Typ,GAP_Sts".
+#
+# Property names the app reads (app/flutter/lib/lands/land_regulations.dart):
+#   agency id:  `agency`, `agency_id`, `type`, `mgrs_type`, `own_type`
+#   unit name:  `unit_name`, `unit`, `name`, `park_name`, `forest_name`
+#
+# Tippecanoe can only *include* properties, not rename them, so raw PAD-US
+# GeoJSON must be renamed to the app's property names first. PAD-US column
+# mapping:
+#
+#   PAD-US column   ->  app property   notes
+#   Unit_Nm         ->  unit_name     the unit name shown on tap
+#   P_ID            ->  unit_id       source unit id (kept for provenance)
+#   Mang_Typ        ->  mgrs_type     manager type (an agency key the app reads)
+#   Mang_Nm         ->  agency        manager name; normalize values to the
+#                                     ruleset agency ids (`usfs`, `blm`, `nps`,
+#                                     ...) so tap lookups match
+#   Own_Typ         ->  own_type      owner type (an agency key the app reads)
+#   Own_Nm          ->  (drop)        not read by the app
+#   GAP_Sts         ->  gap_status    kept for future use
+#
+# Example rename with jq before feeding the script:
+#
+#   jq -c 'map(.properties |= with_entries(
+#         .key |= ({
+#           "Unit_Nm": "unit_name",
+#           "P_ID":    "unit_id",
+#           "Mang_Typ": "mgrs_type",
+#           "Mang_Nm": "agency",
+#           "Own_Typ": "own_type",
+#           "GAP_Sts": "gap_status"
+#         }[.key] // .key)))' pad-us.geojson > pad-us-normalized.geojson
+#   ./pipeline/scripts/build_lands.sh --input pad-us-normalized.geojson \
+#       --output out/lands.pmtiles
+#
+# (For shapefile inputs, do the equivalent with `ogr2ogr -update -sql
+# "SELECT Unit_Nm AS unit_name, ..."`, then convert to GeoJSON.)
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TIPPECANOE_IMAGE="${TIPPECANOE_IMAGE:-opentrail/tippecanoe:2.79.0}"
-TIPPECANOE_REF="${TIPPECANOE_REF:-2.79.0}"
+TIPPECANOE_COMMIT="${TIPPECANOE_COMMIT:-68ab8dcc229f95b8b25877697d5e8d66783af503}"
 LAND_PROPERTIES="${LAND_PROPERTIES:-unit_name,unit_id,agency,type,manager,management_type,ownership_type,gap_status}"
 DOCKERFILE="$REPO_ROOT/pipeline/docker/tippecanoe.Dockerfile"
 
@@ -56,24 +90,25 @@ done
 
 # Build the Tippecanoe image once; Docker caches it for later runs.
 if ! docker image inspect "$TIPPECANOE_IMAGE" >/dev/null 2>&1; then
-  echo "== Building Tippecanoe image ($TIPPECANOE_IMAGE, felt/tippecanoe $TIPPECANOE_REF) =="
+  echo "== Building Tippecanoe image ($TIPPECANOE_IMAGE, felt/tippecanoe $TIPPECANOE_COMMIT) =="
   docker build -t "$TIPPECANOE_IMAGE" \
-    --build-arg "TIPPECANOE_REF=$TIPPECANOE_REF" \
+    --build-arg "TIPPECANOE_COMMIT=$TIPPECANOE_COMMIT" \
     -f "$DOCKERFILE" "$(dirname "$DOCKERFILE")"
 fi
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
-# Mount each input's own directory so shapefile sidecars (.dbf/.shx/.prj)
-# travel with the geometry.
+# Mount each input's own directory read-only so shapefile sidecars
+# (.dbf/.shx/.prj) travel with the geometry, and untrusted GeoJSON can
+# never modify the source directory.
 MOUNTS=()
 CONTAINER_INPUTS=()
 i=0
 for f in "${INPUTS[@]}"; do
   f="$(cd "$(dirname "$f")" && pwd)/$(basename "$f")"
   i=$((i + 1))
-  MOUNTS+=(-v "$(dirname "$f"):/data/in-$i")
+  MOUNTS+=(-v "$(dirname "$f"):/data/in-$i:ro")
   CONTAINER_INPUTS+=("/data/in-$i/$(basename "$f")")
 done
 

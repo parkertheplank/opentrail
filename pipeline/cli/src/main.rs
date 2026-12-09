@@ -192,18 +192,41 @@ fn cmd_build_otg(input: &Path, output: &Path, prune_islands: Option<usize>) -> E
         graph.edge_count(),
         format_bbox(graph_bounds(&graph))
     );
-    if let Err(e) = fs::write(output, graph.serialize_otg()) {
+    if let Err(e) = write_file_atomically(output, &graph.serialize_otg()) {
         return fail(e);
     }
     println!("wrote {}", output.display());
     ExitCode::SUCCESS
 }
 
+/// Writes `bytes` to `output` via a temp file in the output directory,
+/// renamed into place on success (mirroring the catalog and DEM writers).
+fn write_file_atomically(output: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let out_dir = output.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(out_dir)?;
+    let tmp = out_dir.join(format!(
+        ".{}.tmp-{}",
+        output
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("output"),
+        std::process::id()
+    ));
+    let result = fs::write(&tmp, bytes);
+    match result {
+        Ok(()) => fs::rename(&tmp, output),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
 fn cmd_build_catalog(input: &Path, output: &Path, min_distance_m: f64) -> ExitCode {
     match catalog_build::build_catalog(input, output, min_distance_m) {
         Ok(stats) => {
             println!(
-                "catalog: {} hiking relation(s): {} written, {} unassemblable, {} below {min_distance_m:.0} m",
+                "catalog: {} hiking relation(s): {} row(s) written, {} unassemblable, {} below {min_distance_m:.0} m",
                 stats.relations_total, stats.routes_written, stats.skipped_unassemblable,
                 stats.skipped_too_short
             );
@@ -310,13 +333,29 @@ fn cmd_keygen(out_dir: &Path) -> ExitCode {
     }
     let private_path = out_dir.join("opentrail-signing-key");
     let public_path = out_dir.join("opentrail-signing-key.pub");
-    if let Err(e) = fs::write(&private_path, hex::encode(key.to_bytes())) {
-        return fail(e);
-    }
+    // Create the private key with mode 0600 from the start — a write-then-
+    // chmod would leave a short world-readable window.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&private_path, fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&private_path);
+        match file {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(hex::encode(key.to_bytes()).as_bytes()) {
+                    return fail(e);
+                }
+            }
+            Err(e) => return fail(e),
+        }
+    }
+    #[cfg(not(unix))]
+    if let Err(e) = fs::write(&private_path, hex::encode(key.to_bytes())) {
+        return fail(e);
     }
     if let Err(e) = fs::write(&public_path, hex::encode(key.verifying_key().to_bytes())) {
         return fail(e);

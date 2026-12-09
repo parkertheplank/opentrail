@@ -9,13 +9,15 @@
 #   ./pipeline/scripts/build_base.sh --input region.osm.pbf --output out/base.pmtiles
 #
 # Configuration (env):
-#   PLANETILER_IMAGE   Docker image. Default: ghcr.io/onthegomap/planetiler:0.11.2
-#                      (tag verified to exist on ghcr.io; `latest` also works).
+#   PLANETILER_IMAGE   Docker image. Default: ghcr.io/onthegomap/planetiler
+#                      pinned to the 0.11.2 multi-arch image digest
+#                      (resolved via the GHCR registry API; the tag itself can
+#                      be moved, the digest cannot).
 #   JAVA_TOOL_OPTIONS  JVM memory. Default: -Xmx4g
 
 set -euo pipefail
 
-PLANETILER_IMAGE="${PLANETILER_IMAGE:-ghcr.io/onthegomap/planetiler:0.11.2}"
+PLANETILER_IMAGE="${PLANETILER_IMAGE:-ghcr.io/onthegomap/planetiler@sha256:8700aa6806247a3272fca820f99559ff3ec8b313bb54192edad9565c9880b3cc}"
 JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:--Xmx4g}"
 SCHEMA_HOST="$(cd "$(dirname "${BASH_SOURCE[0]}")/../planetiler" && pwd)/opentrail-hiking.yml"
 

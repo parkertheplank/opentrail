@@ -148,6 +148,7 @@ fn main() {
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect(),
         way_members: members,
+        relation_members: Vec::new(),
     };
 
     let relations = vec![

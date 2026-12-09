@@ -95,6 +95,14 @@ fn keygen_sign_verify_round_trip() {
     let key_path = dir.join("opentrail-signing-key");
     let pub_path = dir.join("opentrail-signing-key.pub");
     assert!(key_path.is_file() && pub_path.is_file());
+    // The private key must be created 0600 (never world-readable, even
+    // briefly).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "private key must be 0600 from creation");
+    }
 
     // Fixture pack: build a .otg through the same core path `build-otg` uses.
     let packs_dir = dir.join("packs");
@@ -322,6 +330,7 @@ fn fixture_catalog_osm() -> FixtureOsm {
             ("name".into(), name.into()),
         ],
         way_members: members,
+        relation_members: Vec::new(),
     };
     let mut nodes: Vec<FixtureNode> = Vec::new();
     for (i, lon) in [10.000, 10.002, 10.004, 10.006, 10.008]
@@ -348,6 +357,14 @@ fn fixture_catalog_osm() -> FixtureOsm {
     {
         nodes.push(n(130 + i as i64, 45.030, lon));
     }
+    // Branching route: main line 140-141-142-143 with a side trail 141-144.
+    // Node 141 is a junction (degree 3), so the route splits into three
+    // polylines; every polyline must clear the default 500 m minimum.
+    nodes.push(n(140, 45.040, 10.000));
+    nodes.push(n(141, 45.040, 10.008));
+    nodes.push(n(142, 45.040, 10.016));
+    nodes.push(n(143, 45.040, 10.024));
+    nodes.push(n(144, 45.050, 10.008));
 
     FixtureOsm {
         nodes,
@@ -358,11 +375,14 @@ fn fixture_catalog_osm() -> FixtureOsm {
             w(204, vec![112, 113]),
             w(205, vec![120, 121, 122, 120]),
             w(206, vec![130, 131, 132, 133, 134]),
+            w(207, vec![140, 141, 142, 143]),
+            w(208, vec![141, 144]),
         ],
         relations: vec![
             // Continuous L-shaped route: ~1070 m.
             r(301, "hiking", "Ridge Trail", vec![201, 202]),
-            // Discontinuous: must be skipped and counted.
+            // Discontinuous: two separate polylines, both below the default
+            // minimum, counted per polyline.
             r(302, "walking", "Gap Trail", vec![203, 204]),
             // ~450 m loop: filtered by the default 500 m minimum.
             r(303, "hiking", "Short Loop", vec![205]),
@@ -370,6 +390,11 @@ fn fixture_catalog_osm() -> FixtureOsm {
             r(304, "footway", "Boardwalk", vec![206]),
             // Non-hiking route value: never enters the catalog.
             r(305, "bicycle", "Bike Route", vec![201]),
+            // Branching route: three polylines sharing osm_id 306.
+            r(306, "hiking", "Fork Trail", vec![207, 208]),
+            // Member way 999 does not exist in the extract; the route is
+            // still written from the ways that are present.
+            r(308, "hiking", "Partial Trail", vec![201, 999]),
         ],
     }
 }
@@ -390,11 +415,10 @@ fn build_catalog_schema_and_rtree() {
     ]);
     assert_eq!(code, 0, "build-catalog failed: {stdout}{stderr}");
     assert!(
-        stdout.contains("2 written"),
-        "expected 2 routes, got: {stdout}"
+        stdout.contains("6 row(s) written"),
+        "expected 6 polyline rows, got: {stdout}"
     );
-    assert!(stdout.contains("1 unassemblable"), "{stdout}");
-    assert!(stdout.contains("1 below"), "{stdout}");
+    assert!(stdout.contains("3 below"), "{stdout}");
 
     let conn = rusqlite::Connection::open(&catalog).unwrap();
 
@@ -407,7 +431,7 @@ fn build_catalog_schema_and_rtree() {
         )
         .unwrap()
     };
-    assert_eq!(meta("schema_version"), "1");
+    assert_eq!(meta("schema_version"), "2");
     assert!(
         meta("built_at").contains("T"),
         "built_at: {}",
@@ -423,7 +447,77 @@ fn build_catalog_schema_and_rtree() {
     let count: i64 = conn
         .query_row("SELECT count(*) FROM routes", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(count, 2, "hiking + footway routes only");
+    assert_eq!(count, 6, "Ridge + Boardwalk + 3 Fork branches + Partial");
+
+    // Exactly one segment_no = 0 (longest polyline) per route.
+    let multi: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM (SELECT osm_id FROM routes WHERE segment_no = 0 GROUP BY osm_id HAVING count(*) > 1)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(multi, 0);
+    // segment_no values are dense 0..n per route.
+    let gaps: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM routes r WHERE NOT EXISTS (
+                SELECT 1 FROM routes r2 WHERE r2.osm_id = r.osm_id AND r2.segment_no = r.segment_no - 1
+             ) AND r.segment_no > 0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(gaps, 0);
+
+    // The branch route (306) yields three rows sharing one osm_id, longest
+    // first: the 2-edge main-line half (~1258 m), the side trail (~1113 m),
+    // then the other main-line half (~629 m).
+    let mut stmt = conn
+        .prepare(
+            "SELECT segment_no, distance_m, geometry FROM routes WHERE osm_id = 306 ORDER BY segment_no",
+        )
+        .unwrap();
+    let fork: Vec<(i64, f64, Vec<u8>)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(fork.len(), 3, "junction splits the route into 3 polylines");
+    assert_eq!(
+        fork.iter().map(|(s, _, _)| *s).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    assert!(
+        fork[0].1 > fork[1].1 && fork[1].1 > fork[2].1,
+        "longest first: {:?}",
+        fork.iter().map(|(_, d, _)| d).collect::<Vec<_>>()
+    );
+    // Longest branch is the two-edge half 141 -> 143 (traced from the
+    // junction node). (PBF nanodegree encoding adds tiny float noise, so
+    // coordinates are compared with a small tolerance.)
+    let fork_points = decode_geometry(&fork[0].2).unwrap();
+    assert_eq!(fork_points.len(), 3);
+    let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9;
+    assert!(
+        near(fork_points[0], (45.040, 10.008)),
+        "{:?}",
+        fork_points[0]
+    );
+    assert!(
+        near(*fork_points.last().unwrap(), (45.040, 10.024)),
+        "{:?}",
+        fork_points.last().unwrap()
+    );
+    // Every other branch touches the junction point at one of its ends.
+    for (segment_no, _, geometry) in fork.iter().skip(1) {
+        let pts = decode_geometry(geometry).unwrap();
+        assert!(
+            near(pts[0], (45.040, 10.008)) || near(*pts.last().unwrap(), (45.040, 10.008)),
+            "row {segment_no}: {:?}",
+            pts
+        );
+    }
 
     let (_osm_id, distance, is_loop, name): (i64, f64, i64, String) = conn
         .query_row(
@@ -439,6 +533,16 @@ fn build_catalog_schema_and_rtree() {
         (1000.0..=1150.0).contains(&distance),
         "unexpected distance {distance}"
     );
+
+    // The route with a missing member way is still written from way 201.
+    let partial_points: usize = conn
+        .query_row(
+            "SELECT length(geometry) FROM routes WHERE osm_id = 308",
+            [],
+            |row| Ok((row.get::<_, i64>(0).unwrap() as usize - 4) / 16),
+        )
+        .unwrap();
+    assert_eq!(partial_points, 5, "only the present member way's nodes");
 
     // The index on osm_id exists.
     let idx: i64 = conn
@@ -491,7 +595,8 @@ fn build_catalog_schema_and_rtree() {
     let (lat, lon) = *points.last().unwrap();
     assert!((lat - 45.004).abs() < 1e-9 && (lon - 10.008).abs() < 1e-9);
 
-    // --min-distance-m 0 keeps the short loop and flags it as a loop.
+    // --min-distance-m 0 keeps the short loop and the two Gap Trail halves,
+    // and flags the loop as a loop.
     let catalog0 = dir.join("catalog0.sqlite");
     let (code, stdout, stderr) = run(&[
         "build-catalog",
@@ -513,7 +618,200 @@ fn build_catalog_schema_and_rtree() {
     let count0: i64 = conn0
         .query_row("SELECT count(*) FROM routes", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(count0, 3);
+    // 6 from before + the short loop + both Gap Trail halves.
+    assert_eq!(count0, 9);
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn build_catalog_super_route_relation_members() {
+    let dir = unique_tmp("catalog-super");
+    let n = |id: i64, lat: f64, lon: f64| FixtureNode {
+        id,
+        lat,
+        lon,
+        tags: vec![],
+    };
+    let w = |id: i64, node_ids: Vec<i64>| FixtureWay {
+        id,
+        node_ids,
+        tags: vec![("highway".into(), "path".into())],
+    };
+    let mut osm = FixtureOsm::default();
+    for (i, lon) in [10.000, 10.004, 10.008, 10.012, 10.016]
+        .into_iter()
+        .enumerate()
+    {
+        osm.nodes.push(n(401 + i as i64, 46.000, lon));
+    }
+    // Way 401 = nodes 401..403, way 402 = nodes 403..405 (continues from 403).
+    osm.ways.push(w(401, vec![401, 402, 403]));
+    osm.ways.push(w(402, vec![403, 404, 405]));
+    // Inner route holds only the second way; the outer route includes the
+    // first way and the inner route as a member.
+    osm.relations.push(FixtureRelation {
+        id: 501,
+        tags: vec![
+            ("type".into(), "route".into()),
+            ("route".into(), "hiking".into()),
+            ("name".into(), "Inner Route".into()),
+        ],
+        way_members: vec![402],
+        relation_members: Vec::new(),
+    });
+    osm.relations.push(FixtureRelation {
+        id: 502,
+        tags: vec![
+            ("type".into(), "route".into()),
+            ("route".into(), "hiking".into()),
+            ("name".into(), "Outer Route".into()),
+        ],
+        way_members: vec![401],
+        relation_members: vec![501],
+    });
+    let pbf = dir.join("fixture.osm.pbf");
+    opentrail_pipeline::pbf_fixture::write_osm_pbf(&pbf, &osm).unwrap();
+
+    let catalog = dir.join("catalog.sqlite");
+    let (code, stdout, stderr) = run(&[
+        "build-catalog",
+        "--input",
+        pbf.to_str().unwrap(),
+        "--output",
+        catalog.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "build-catalog failed: {stdout}{stderr}");
+
+    let conn = rusqlite::Connection::open(&catalog).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM routes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 2, "inner + outer route");
+
+    // The outer route's geometry includes the inner route's ways, joined at
+    // the shared node 403: one 5-point polyline.
+    let blob: Vec<u8> = conn
+        .query_row("SELECT geometry FROM routes WHERE osm_id = 502", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let points = decode_geometry(&blob).expect("geometry decodes");
+    assert_eq!(points.len(), 5);
+    assert_eq!(points[0], (46.000, 10.000));
+    assert_eq!(*points.last().unwrap(), (46.000, 10.016));
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn build_catalog_antimeridian_two_rtree_rows() {
+    let dir = unique_tmp("catalog-antimeridian");
+    let n = |id: i64, lat: f64, lon: f64| FixtureNode {
+        id,
+        lat,
+        lon,
+        tags: vec![],
+    };
+    let way = FixtureWay {
+        id: 601,
+        node_ids: vec![601, 602, 603, 604],
+        tags: vec![("highway".into(), "path".into())],
+    };
+    let osm = FixtureOsm {
+        nodes: vec![
+            n(601, 45.000, 179.999),
+            n(602, 45.000, 180.000),
+            n(603, 45.001, -179.999),
+            n(604, 45.002, -179.998),
+        ],
+        ways: vec![way],
+        relations: vec![FixtureRelation {
+            id: 701,
+            tags: vec![
+                ("type".into(), "route".into()),
+                ("route".into(), "hiking".into()),
+                ("name".into(), "Dateline Trail".into()),
+            ],
+            way_members: vec![601],
+            relation_members: Vec::new(),
+        }],
+    };
+    let pbf = dir.join("fixture.osm.pbf");
+    opentrail_pipeline::pbf_fixture::write_osm_pbf(&pbf, &osm).unwrap();
+
+    let catalog = dir.join("catalog.sqlite");
+    let (code, stdout, stderr) = run(&[
+        "build-catalog",
+        "--input",
+        pbf.to_str().unwrap(),
+        "--output",
+        catalog.to_str().unwrap(),
+        "--min-distance-m",
+        "0",
+    ]);
+    assert_eq!(code, 0, "build-catalog failed: {stdout}{stderr}");
+
+    let conn = rusqlite::Connection::open(&catalog).unwrap();
+    let (_min_lat, _max_lat, min_lon, max_lon): (f64, f64, f64, f64) = conn
+        .query_row(
+            "SELECT min_lat, max_lat, min_lon, max_lon FROM routes WHERE osm_id = 701",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert!(
+        min_lon > max_lon,
+        "wrapped bounds must have min_lon > max_lon: {min_lon} > {max_lon}"
+    );
+    assert!((min_lon - 179.999).abs() < 1e-9, "{min_lon}");
+    assert!((max_lon + 179.998).abs() < 1e-9, "{max_lon}");
+
+    // One R-tree row spanning the full longitude range: bbox queries on
+    // either side of the antimeridian find the route (the wrapped, exact
+    // bounds live in `routes`).
+    let rtree_rows: Vec<(f64, f64, f64, f64)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT min_lat, max_lat, min_lon, max_lon FROM route_rtree WHERE id = (
+                    SELECT id FROM routes WHERE osm_id = 701
+                 )",
+            )
+            .unwrap();
+        stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    };
+    assert_eq!(rtree_rows.len(), 1);
+    assert!(
+        rtree_rows
+            .iter()
+            .any(|&(_, _, min, max)| (min + 180.0).abs() < 1e-9 && (max - 180.0).abs() < 1e-9),
+        "{rtree_rows:?}"
+    );
+
+    // A bbox query on either side of the antimeridian finds the route.
+    let hit_east: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM route_rtree WHERE min_lon <= 179.9995 AND max_lon >= 179.9995
+             AND min_lat <= 45.0 AND max_lat >= 45.0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(hit_east, 1);
+    let hit_west: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM route_rtree WHERE min_lon <= -179.999 AND max_lon >= -179.999
+             AND min_lat <= 45.001 AND max_lat >= 45.001",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(hit_west, 1);
 
     fs::remove_dir_all(&dir).ok();
 }
@@ -530,7 +828,10 @@ use tiff::tags::Tag;
 /// Writes a small synthetic single-band float32 GeoTIFF covering
 /// lat [44.99, 45.00] x lon [10.00, 10.01] (32x32 cells, 0.01°/32 each) with
 /// elevation = 100 + row meters (row 0 = north edge).
-fn fixture_geotiff(path: &std::path::Path) {
+///
+/// `raster_type` is the GTRasterTypeGeoKey value: 1 = PixelIsArea (default),
+/// 2 = PixelIsPoint.
+fn fixture_geotiff(path: &std::path::Path, raster_type: u16) {
     use tiff::encoder::TiffEncoder;
 
     const CELLS: u32 = 32;
@@ -560,9 +861,22 @@ fn fixture_geotiff(path: &std::path::Path) {
         .unwrap();
     // GeoKeyDirectoryTag: [version, revision, minor, numKeys, (key, loc, cnt, val)*]
     let keys: [u16; 16] = [
-        1, 1, 0, 3, 1024, 0, 1, 2, // GTModelTypeGeoKey = 2 (geographic)
-        1025, 0, 1, 1, // GTRasterTypeGeoKey = 1 (pixel is area)
-        2048, 0, 1, 4326, // GeographicTypeGeoKey = EPSG:4326
+        1,
+        1,
+        0,
+        3,
+        1024,
+        0,
+        1,
+        2, // GTModelTypeGeoKey = 2 (geographic)
+        1025,
+        0,
+        1,
+        raster_type, // GTRasterTypeGeoKey (1 = area, 2 = point)
+        2048,
+        0,
+        1,
+        4326, // GeographicTypeGeoKey = EPSG:4326
     ];
     img.write_tag(Tag::GeoKeyDirectoryTag, keys).unwrap();
     let offset = img.write_data(&data[..]).unwrap();
@@ -586,7 +900,7 @@ fn lat_of_y_frac(frac: f64) -> f64 {
 fn build_dem_round_trip_and_nodata() {
     let dir = unique_tmp("dem");
     let tif = dir.join("fixture.tif");
-    fixture_geotiff(&tif);
+    fixture_geotiff(&tif, 1);
 
     let pmtiles_path = dir.join("dem.pmtiles");
     let (code, stdout, stderr) = run(&[
@@ -693,6 +1007,170 @@ fn build_dem_round_trip_and_nodata() {
     assert_eq!(
         t0_pixel, -32_768.0,
         "z0 tile pixel centers are all outside the tiny raster"
+    );
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn build_dem_pixel_is_point_sampling() {
+    let dir = unique_tmp("dem-point");
+    let tif = dir.join("fixture-point.tif");
+    // Same grid as `fixture_geotiff`, but tagged PixelIsPoint: the tiepoint
+    // maps raster (0,0) to the *center* of cell (0,0).
+    fixture_geotiff(&tif, 2);
+
+    let pmtiles_path = dir.join("dem.pmtiles");
+    let (code, stdout, stderr) = run(&[
+        "build-dem",
+        "--input",
+        tif.to_str().unwrap(),
+        "--output",
+        pmtiles_path.to_str().unwrap(),
+        "--min-zoom",
+        "0",
+        "--max-zoom",
+        "12",
+    ]);
+    assert_eq!(code, 0, "build-dem (PixelIsPoint) failed: {stdout}{stderr}");
+
+    let reader = pmtiles::PmTilesReader::new_with_path(&pmtiles_path).unwrap();
+    let coord = TileCoord::new(12, 2161, 1473).unwrap();
+    let tile = reader
+        .get_tile(coord)
+        .unwrap()
+        .expect("z12 tile must exist");
+    let decoder = png::Decoder::new(Cursor::new(&tile[..]));
+    let mut png_reader = decoder.read_info().unwrap();
+    let mut buf = vec![0u8; png_reader.output_buffer_size().unwrap()];
+    png_reader.next_frame(&mut buf).unwrap();
+    let pixel = |px: u32, py: u32| -> f64 {
+        let i = ((py * 256 + px) * 3) as usize;
+        opentrail_core::dem::decode_terrarium_rgb(buf[i], buf[i + 1], buf[i + 2])
+    };
+
+    let n = 4096.0f64;
+    let step = 0.01 / 32.0;
+    // Fractional source cell for a tile pixel under each raster type.
+    let cell_frac = |px: u32, py: u32| -> (f64, f64) {
+        let lon = (2161.0 + (px as f64 + 0.5) / 256.0) / n * 360.0 - 180.0;
+        let lat = lat_of_y_frac((1473.0 + (py as f64 + 0.5) / 256.0) / n);
+        ((lon - 10.0) / step, (45.0 - lat) / step)
+    };
+
+    // Find a pixel whose nearest center cell (round) differs from the
+    // containing cell (floor) along either axis — the exact case the review
+    // flagged for PixelIsPoint rasters.
+    let mut found = None;
+    'outer: for py in 0..256u32 {
+        for px in 0..256u32 {
+            let (fx, fy) = cell_frac(px, py);
+            let in_area = (0.0..32.0).contains(&fx) && (0.0..32.0).contains(&fy);
+            if !in_area {
+                continue;
+            }
+            let (_c_area, r_area) = (fx.floor(), fy.floor());
+            let (c_point, r_point) = (fx.round(), fy.round());
+            if (r_area != r_point)
+                && c_point >= 0.0
+                && r_point >= 0.0
+                && c_point < 32.0
+                && r_point < 32.0
+            {
+                found = Some((px, py, 100.0 + r_point, 100.0 + r_area));
+                break 'outer;
+            }
+        }
+    }
+    let Some((px, py, expected_point, expected_area)) = found else {
+        panic!("no tile pixel distinguishes PixelIsPoint from PixelIsArea sampling");
+    };
+    // The pixel decodes to the nearest cell *center* value.
+    assert_eq!(
+        pixel(px, py),
+        expected_point,
+        "PixelIsPoint must sample the nearest cell center"
+    );
+    // ...and not the containing-cell value the old (area) sampling would use.
+    assert_ne!(pixel(px, py), expected_area);
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn build_dem_rejects_out_of_range_longitude() {
+    // Writes a single-band float32 GeoTIFF in EPSG:3857 with its west edge at
+    // `x0` meters (Web Mercator) and 32x32 cells of 30 m.
+    let fixture_mercator = |path: &std::path::Path, x0: f64| {
+        use tiff::encoder::TiffEncoder;
+
+        const CELLS: u32 = 32;
+        let file = fs::File::create(path).unwrap();
+        let mut enc = TiffEncoder::new(file).unwrap();
+        let mut data = Vec::with_capacity((CELLS * CELLS) as usize);
+        for row in 0..CELLS {
+            for _col in 0..CELLS {
+                data.push(100.0f32 + row as f32);
+            }
+        }
+        let mut img = enc.image_directory().unwrap();
+        img.write_tag(Tag::ImageWidth, CELLS).unwrap();
+        img.write_tag(Tag::ImageLength, CELLS).unwrap();
+        img.write_tag(Tag::BitsPerSample, [32u16]).unwrap();
+        img.write_tag(Tag::SampleFormat, [3u16]).unwrap();
+        img.write_tag(Tag::Compression, 1u16).unwrap();
+        img.write_tag(Tag::PhotometricInterpretation, 1u16).unwrap();
+        img.write_tag(Tag::RowsPerStrip, CELLS).unwrap();
+        img.write_tag(Tag::ModelPixelScaleTag, [30.0f64, 30.0, 0.0])
+            .unwrap();
+        img.write_tag(Tag::ModelTiepointTag, [0.0, 0.0, 0.0, x0, 0.0, 0.0f64])
+            .unwrap();
+        let keys: [u16; 16] = [
+            1, 1, 0, 3, 1024, 0, 1, 1, // GTModelTypeGeoKey = 1 (projected)
+            1025, 0, 1, 1, // GTRasterTypeGeoKey = 1 (pixel is area)
+            3078, 0, 1, 3857, // ProjectedCSTypeGeoKey = EPSG:3857
+        ];
+        img.write_tag(Tag::GeoKeyDirectoryTag, keys).unwrap();
+        let offset = img.write_data(&data[..]).unwrap();
+        img.write_tag(Tag::StripOffsets, [offset as u32]).unwrap();
+        img.write_tag(Tag::StripByteCounts, [(data.len() * 4) as u32])
+            .unwrap();
+        img.finish().unwrap();
+    };
+
+    let dir = unique_tmp("dem-lonrange");
+    // merc_x(180°) = 20037508.34...: an east edge beyond it wraps around the
+    // globe and must be rejected, not silently clamped away.
+    let tif_east = dir.join("fixture-east-merc.tif");
+    fixture_mercator(&tif_east, 20_040_000.0);
+    let pmtiles_path = dir.join("dem-east.pmtiles");
+    let (code, _stdout, stderr) = run(&[
+        "build-dem",
+        "--input",
+        tif_east.to_str().unwrap(),
+        "--output",
+        pmtiles_path.to_str().unwrap(),
+    ]);
+    assert_ne!(code, 0, "east-of-180° input must be rejected");
+    assert!(
+        stderr.contains("180"),
+        "error should mention the longitude range: {stderr}"
+    );
+
+    // The same raster inside the range builds fine.
+    let tif_ok = dir.join("fixture-ok-merc.tif");
+    fixture_mercator(&tif_ok, 1_600_000.0);
+    let pmtiles_path = dir.join("dem-ok.pmtiles");
+    let (code, stdout, stderr) = run(&[
+        "build-dem",
+        "--input",
+        tif_ok.to_str().unwrap(),
+        "--output",
+        pmtiles_path.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        code, 0,
+        "in-range mercator fixture rejected: {stdout}{stderr}"
     );
 
     fs::remove_dir_all(&dir).ok();

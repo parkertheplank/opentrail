@@ -29,7 +29,7 @@ pub struct WayInfo {
 /// Decides whether an OSM way belongs in the walkable trail graph.
 ///
 /// Rules: `highway` must be one of [`WALKABLE_HIGHWAYS`] and the way must not
-/// be `access=private` or `access=no`.
+/// be `access=private|no` or `foot=no|private`.
 pub fn is_walkable_way<'a, I>(tags: I) -> bool
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
@@ -40,6 +40,7 @@ where
         match key {
             "highway" => highway = Some(value),
             "access" if value == "private" || value == "no" => blocked = true,
+            "foot" if value == "no" || value == "private" => blocked = true,
             _ => {}
         }
     }
@@ -81,8 +82,11 @@ pub fn map_sac_scale(sac: Option<&str>) -> SacScale {
 ///
 /// Two passes over the file keep memory bounded: pass 1 collects walkable
 /// ways and the node ids they reference; pass 2 collects coordinates for only
-/// those nodes. Edge elevations/gains are left unknown (`NaN` / 0) until the
-/// DEM stage of the pipeline is wired in (Phase 1).
+/// those nodes.
+///
+/// Elevation is NOT populated yet: graph nodes carry `ele_m = NaN` and edge
+/// gain/loss stays 0 until the DEM stage of the pipeline is wired in (see the
+/// note on `TrailNode.id` below for the other pending format change).
 pub fn build_otg_from_pbf(path: &Path) -> Result<TrailGraph, Box<dyn std::error::Error>> {
     use osmpbf::{Element, ElementReader};
 
@@ -185,6 +189,8 @@ pub fn build_otg_from_pbf(path: &Path) -> Result<TrailGraph, Box<dyn std::error:
             // NOTE: TrailNode.id is u32; modern OSM ids exceed that range, so
             // Phase 0 uses the graph index as the stable id. Widen the field
             // (or add an osm_id table) when device-side graph updates land.
+            // Elevation (ele_m) is left NaN; gain/loss stay 0 — elevation is
+            // not populated yet (see the build_otg_from_pbf doc comment).
             id: index as u32,
             lat,
             lon,
@@ -249,6 +255,23 @@ mod tests {
         assert!(is_walkable_way(tags(&[
             ("highway", "track"),
             ("motor_vehicle", "private")
+        ])));
+    }
+
+    #[test]
+    fn foot_restrictions_exclude_ways() {
+        assert!(!is_walkable_way(tags(&[
+            ("highway", "footway"),
+            ("foot", "no")
+        ])));
+        assert!(!is_walkable_way(tags(&[
+            ("highway", "path"),
+            ("foot", "private")
+        ])));
+        // Explicit foot=yes overrides nothing else but stays walkable.
+        assert!(is_walkable_way(tags(&[
+            ("highway", "path"),
+            ("foot", "yes")
         ])));
     }
 
