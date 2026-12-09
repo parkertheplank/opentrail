@@ -49,3 +49,33 @@ jobs:
       - name: Tests
         working-directory: app/flutter
         run: flutter test
+
+  pipeline:
+    name: Pipeline scripts (Docker, tiny fixtures)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax-check shell scripts
+        run: |
+          for s in pipeline/scripts/*.sh; do
+            bash -n "$s"
+          done
+
+      - name: Build base.pmtiles (Planetiler hiking profile)
+        run: |
+          ./pipeline/scripts/build_base.sh \
+            --input pipeline/test-fixtures/mini.osm.pbf \
+            --output pipeline/out/base.pmtiles
+
+      - name: Build lands.pmtiles (Tippecanoe)
+        run: |
+          ./pipeline/scripts/build_lands.sh \
+            --input pipeline/test-fixtures/lands.geojson \
+            --output pipeline/out/lands.pmtiles
+
+      - name: Check outputs
+        run: |
+          ls -la pipeline/out/
+          test -s pipeline/out/base.pmtiles
+          test -s pipeline/out/lands.pmtiles
