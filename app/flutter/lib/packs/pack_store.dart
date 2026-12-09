@@ -10,6 +10,7 @@ library;
 import 'dart:convert';
 import 'dart:io';
 
+import '../support/backup_exclusion.dart';
 import 'pack_verifier.dart';
 
 /// An installed pack record.
@@ -159,6 +160,10 @@ class PackStore {
       ),
     ];
     await directory.create(recursive: true);
+    // The pack store is re-downloadable device-local data: keep it out of
+    // iCloud backups (no-op on non-iOS platforms).
+    await excludeFromIcloudBackup(directory.path);
+    await excludeFromIcloudBackup(_indexFile.path);
     await _indexFile.writeAsString(jsonEncode({
       'format_version': 1,
       'packs': [for (final p in packs) p.toJson()],

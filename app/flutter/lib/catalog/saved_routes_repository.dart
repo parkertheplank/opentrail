@@ -15,6 +15,8 @@ library;
 import 'dart:convert';
 import 'dart:io';
 
+import '../support/backup_exclusion.dart';
+
 /// One saved route reference.
 class SavedRoute {
   const SavedRoute({
@@ -79,6 +81,9 @@ class FileSavedRoutesRepository implements SavedRoutesRepository {
 
   Future<void> _write(Map<int, SavedRoute> routes) async {
     await file.parent.create(recursive: true);
+    // Saved routes are device-local and re-creatable by re-saving; keep the
+    // file out of iCloud backups (no-op on non-iOS platforms).
+    await excludeFromIcloudBackup(file.path);
     final ordered = routes.values.toList()
       ..sort((a, b) => a.savedAt.compareTo(b.savedAt));
     await file.writeAsString(jsonEncode({

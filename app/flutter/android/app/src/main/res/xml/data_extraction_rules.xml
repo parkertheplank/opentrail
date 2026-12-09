@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Exclude everything from cloud backup and device-to-device transfer
+     (Android 12+ data extraction). The pack store, saved routes, and the
+     catalog are re-downloadable and must never leave the device. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude all="true" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude all="true" />
+    </device-transfer>
+</data-extraction-rules>
