@@ -392,7 +392,8 @@ pub fn sanitize_and_privacy_trim_gpx(
         trim_start_m,
         trim_end_m,
         strip_timestamps,
-    );
+    )
+    .map_err(|e| FfiError::InvalidInput(e.to_string()))?;
     let points = sanitized
         .points
         .iter()

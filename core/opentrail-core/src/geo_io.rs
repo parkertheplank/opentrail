@@ -80,6 +80,14 @@ pub enum GpxError {
     InvalidCoordinate { index: usize, reason: String },
     #[error("GPX parse error: {0}")]
     Parse(String),
+    #[error(
+        "track is {total:.0} m long, shorter than the requested trims ({start:.0} m + {end:.0} m); the Privacy Trim Gate never publishes a degraded track"
+    )]
+    TrimExceedsTrack { total: f64, start: f64, end: f64 },
+    #[error(
+        "privacy trim left fewer than two retained points; the track is too short or too close to its own endpoints"
+    )]
+    TrimLeftTooFewPoints,
 }
 
 /// Parses and sanitizes a GPX document with the default limits.
@@ -152,6 +160,19 @@ pub fn parse_and_sanitize_gpx_with_limits(
         }
     }
 
+    // The literal-string pre-count above can be bypassed by a namespace
+    // prefix (`<a:trkpt>`), so the authoritative cap is the number of
+    // vertices actually parsed: track points plus (ignored but still
+    // parsed) waypoints and route points.
+    let parsed_vertices = points.len()
+        + doc.waypoints.len()
+        + doc.routes.iter().map(|r| r.points.len()).sum::<usize>();
+    if parsed_vertices > limits.max_vertices {
+        return Err(GpxError::TooManyVertices {
+            max: limits.max_vertices,
+        });
+    }
+
     let first_track = doc.tracks.first();
     let name = first_track
         .and_then(|t| t.name.as_deref())
@@ -174,13 +195,24 @@ fn count_occurrences(haystack: &str, needle: &str) -> usize {
 
 /// Strips unsafe characters from user-provided text (track names, notes).
 ///
-/// Removes `<` and `>` (defusing HTML/script injection in any consumer of the
-/// text) and all control characters, and truncates to 256 chars. Returns
-/// `None` when nothing printable remains.
+/// Removes `<` and `>` (defusing HTML/script injection in any consumer of
+/// the text), all control characters, Unicode bidi overrides and isolates
+/// (U+202A–U+202E, U+2060–U+206F) and zero-width/format characters
+/// (U+200B–U+200F, U+FEFF) that could visually reorder or hide content, and
+/// truncates to 256 chars. Returns `None` when nothing printable remains.
 pub fn sanitize_text(text: &str) -> Option<String> {
     let cleaned: String = text
         .chars()
-        .filter(|c| !c.is_control() && *c != '<' && *c != '>')
+        .filter(|c| {
+            let code = *c as u32;
+            !c.is_control()
+                && *c != '<'
+                && *c != '>'
+                && !(0x200B..=0x200F).contains(&code)
+                && !(0x202A..=0x202E).contains(&code)
+                && !(0x2060..=0x206F).contains(&code)
+                && code != 0xFEFF
+        })
         .take(256)
         .collect();
     let trimmed = cleaned.trim();
@@ -191,110 +223,191 @@ pub fn sanitize_text(text: &str) -> Option<String> {
     }
 }
 
-/// Applies the mandatory **Privacy Trim Gate** (§6.3): trims `trim_start_m`
-/// meters from the start and `trim_end_m` meters from the end of `track`
-/// (by cumulative geodesic distance), and optionally strips absolute
-/// timestamps, replacing them with elapsed seconds since the first retained
-/// point.
+/// Applies the mandatory **Privacy Trim Gate** (§6.3): cuts `trim_start_m`
+/// meters from the start and `trim_end_m` meters from the end of `track` by
+/// cumulative geodesic distance, cuts the line at *exactly* those distances
+/// by interpolating along the track, drops every retained point that lies
+/// within the trim radius of the original first or last point, and (when
+/// `strip_timestamps` is set) strips absolute timestamps in favor of
+/// elapsed seconds since the first retained point.
 ///
-/// If the track is shorter than the requested trims, the trims are clamped so
-/// at least two points survive (the trims split the remaining distance).
+/// The gate never clamps the trims, re-adds neighboring points, or returns
+/// an empty/near-empty track: it fails with [`GpxError::TrimExceedsTrack`]
+/// when the track is shorter than the two trims, or
+/// [`GpxError::TrimLeftTooFewPoints`] when nothing usable remains.
 pub fn apply_privacy_trim(
     track: &mut Vec<TrackPoint>,
     trim_start_m: f64,
     trim_end_m: f64,
     strip_timestamps: bool,
-) {
-    if track.is_empty() {
-        return;
-    }
-    if strip_timestamps {
-        let first = track[0].time_unix_s;
-        let mut cum = 0.0;
-        for i in 0..track.len() {
-            if i > 0 {
-                cum += track[i - 1].coord.distance_m(track[i].coord);
-            }
-            track[i].time_unix_s = None;
-            track[i].elapsed_s = Some(cum);
-        }
-        let _ = first;
-        if track.len() < 2 {
-            return;
-        }
-    }
+) -> Result<(), GpxError> {
+    *track = privacy_trim(track, trim_start_m, trim_end_m, strip_timestamps)?;
+    Ok(())
+}
 
+/// The trim algorithm proper. Non-finite or negative trims are clamped to
+/// zero (hard validation of the trim arguments is a separate, stricter
+/// layer).
+fn privacy_trim(
+    track: &[TrackPoint],
+    trim_start_m: f64,
+    trim_end_m: f64,
+    strip_timestamps: bool,
+) -> Result<Vec<TrackPoint>, GpxError> {
+    let trim_start_m = trim_start_m.max(0.0);
+    let trim_end_m = trim_end_m.max(0.0);
     if track.len() < 2 {
-        return;
+        return Err(GpxError::TrimExceedsTrack {
+            total: 0.0,
+            start: trim_start_m,
+            end: trim_end_m,
+        });
     }
 
-    // Cumulative geodesic distances.
+    // Cumulative geodesic distances and the total length.
     let mut cum = Vec::with_capacity(track.len());
     let mut total = 0.0;
     cum.push(0.0);
-    for i in 1..track.len() {
-        total += track[i - 1].coord.distance_m(track[i].coord);
+    for pair in track.windows(2) {
+        total += pair[0].coord.distance_m(pair[1].coord);
         cum.push(total);
     }
 
-    // Clamp trims so at least a middle sliver survives.
-    let mut start_trim = trim_start_m.max(0.0);
-    let mut end_trim = trim_end_m.max(0.0);
-    if start_trim + end_trim >= total {
-        start_trim = total / 2.0;
-        end_trim = total / 2.0;
+    if trim_start_m + trim_end_m >= total {
+        return Err(GpxError::TrimExceedsTrack {
+            total,
+            start: trim_start_m,
+            end: trim_end_m,
+        });
     }
 
-    let keep_from = start_trim;
-    let keep_to = total - end_trim;
-    let mut retained: Vec<TrackPoint> = Vec::new();
-    let mut retained_cum: Vec<f64> = Vec::new();
-    for (i, point) in track.iter().enumerate() {
-        if cum[i] >= keep_from && cum[i] <= keep_to {
-            retained.push(*point);
-            retained_cum.push(cum[i]);
+    let keep_from = trim_start_m;
+    let keep_to = total - trim_end_m;
+    let first_coord = track[0].coord;
+    let last_coord = track[track.len() - 1].coord;
+
+    // Timestamp and elevation of the cut points, linearly interpolated
+    // along their segment, for elapsed-second and elevation continuity
+    // (absolute timestamps themselves are only ever stripped).
+    let cut_time = |i: usize, target: f64| -> Option<i64> {
+        let seg_len = cum[i + 1] - cum[i];
+        if seg_len <= 0.0 {
+            return track[i].time_unix_s;
         }
+        let frac = (target - cum[i]) / seg_len;
+        match (track[i].time_unix_s, track[i + 1].time_unix_s) {
+            (Some(a), Some(b)) => Some(a + ((b - a) as f64 * frac).round() as i64),
+            _ => None,
+        }
+    };
+    let cut_elevation = |i: usize, target: f64| -> Option<f64> {
+        let seg_len = cum[i + 1] - cum[i];
+        if seg_len <= 0.0 {
+            return track[i].elevation_m;
+        }
+        let frac = (target - cum[i]) / seg_len;
+        match (track[i].elevation_m, track[i + 1].elevation_m) {
+            (Some(a), Some(b)) => Some(a + (b - a) * frac),
+            _ => None,
+        }
+    };
+
+    // Find the segment [i, i+1] containing `target` (cum[i] <= target <=
+    // cum[i+1]); returns the interpolation fraction along it.
+    let cut_segment = |target: f64| -> Option<(usize, f64)> {
+        for i in 0..track.len() - 1 {
+            if cum[i] <= target && target <= cum[i + 1] {
+                let seg_len = cum[i + 1] - cum[i];
+                let frac = if seg_len <= 0.0 {
+                    0.0
+                } else {
+                    (target - cum[i]) / seg_len
+                };
+                return Some((i, frac));
+            }
+        }
+        None
+    };
+
+    let interpolate_coord = |a: Coord, b: Coord, frac: f64| Coord {
+        lat: a.lat + (b.lat - a.lat) * frac,
+        lon: a.lon + (b.lon - a.lon) * frac,
+    };
+
+    let mut retained: Vec<TrackPoint> = Vec::new();
+    let mut retained_time: Vec<Option<i64>> = Vec::new();
+    let mut push = |point: TrackPoint, time: Option<i64>| {
+        // The point's absolute timestamp is kept here; the strip step below
+        // drops it when `strip_timestamps` is set. Cut points carry no
+        // timestamp of their own (`time` is only used for elapsed seconds).
+        retained.push(TrackPoint {
+            elapsed_s: None,
+            ..point
+        });
+        retained_time.push(time);
+    };
+
+    // Start cut: a new point exactly `trim_start_m` along the track.
+    if let Some((i, frac)) = cut_segment(keep_from) {
+        push(
+            TrackPoint {
+                coord: interpolate_coord(track[i].coord, track[i + 1].coord, frac),
+                elevation_m: cut_elevation(i, keep_from),
+                time_unix_s: None,
+                elapsed_s: None,
+            },
+            cut_time(i, keep_from),
+        );
     }
-    // Guarantee at least two points: add the closest points to each boundary.
+    // Interior points, strictly inside the retained window. Original points
+    // are subject to the endpoint-proximity rule below.
+    for (i, point) in track.iter().enumerate() {
+        if cum[i] <= keep_from || cum[i] >= keep_to {
+            continue;
+        }
+        // A loop track can pass near its own start or end in space long
+        // after the distance window has moved on; such points still reveal
+        // the trimmed endpoint and are dropped as well.
+        let near_start = point.coord.distance_m(first_coord) <= trim_start_m;
+        let near_end = point.coord.distance_m(last_coord) <= trim_end_m;
+        if near_start || near_end {
+            continue;
+        }
+        push(*point, point.time_unix_s);
+    }
+    // End cut: a new point exactly `trim_end_m` before the track's end.
+    if let Some((i, frac)) = cut_segment(keep_to) {
+        push(
+            TrackPoint {
+                coord: interpolate_coord(track[i].coord, track[i + 1].coord, frac),
+                elevation_m: cut_elevation(i, keep_to),
+                time_unix_s: None,
+                elapsed_s: None,
+            },
+            cut_time(i, keep_to),
+        );
+    }
+
     if retained.len() < 2 {
-        let first = nearest_index(&cum, keep_from);
-        let last = nearest_index(&cum, keep_to);
-        retained.clear();
-        retained_cum.clear();
-        let (a, b) = if first == last {
-            (first.saturating_sub(1).min(track.len() - 2), first + 1)
-        } else {
-            (first.min(last), first.max(last))
-        };
-        retained.push(track[a]);
-        retained_cum.push(cum[a]);
-        retained.push(track[b]);
-        retained_cum.push(cum[b]);
+        return Err(GpxError::TrimLeftTooFewPoints);
     }
 
     if strip_timestamps {
-        let base = retained_cum[0];
+        // Elapsed seconds since the first retained point (from the retained
+        // timestamps, which are dropped afterwards). This is genuinely
+        // time-based: the previous implementation stored cumulative
+        // *meters* here, so two points 1.1 km apart reported 1111 "seconds".
+        let base = retained_time[0];
         for (i, point) in retained.iter_mut().enumerate() {
+            point.elapsed_s = match (base, retained_time[i]) {
+                (Some(base_t), Some(t)) => Some((t - base_t) as f64),
+                _ => None,
+            };
             point.time_unix_s = None;
-            point.elapsed_s = Some(retained_cum[i] - base);
         }
     }
 
-    *track = retained;
-}
-
-/// Index of the value in `values` closest to `target`.
-fn nearest_index(values: &[f64], target: f64) -> usize {
-    let mut best = 0usize;
-    let mut best_dist = f64::INFINITY;
-    for (i, v) in values.iter().enumerate() {
-        let d = (v - target).abs();
-        if d < best_dist {
-            best_dist = d;
-            best = i;
-        }
-    }
-    best
+    Ok(retained)
 }
 
 /// Simplifies a track with Douglas-Peucker (`geo::Simplify`).
@@ -423,6 +536,38 @@ mod tests {
         ));
     }
 
+    /// One degree of longitude/latitude at the equator under
+    /// `Coord::distance_m` (haversine with R = 6 371 km).
+    const M_PER_DEG_EQ: f64 = std::f64::consts::PI * 6_371_000.0 / 180.0;
+
+    #[test]
+    fn rejects_namespace_prefixed_vertex_flood() {
+        // The literal `<trkpt` pre-count misses namespace-prefixed points;
+        // the parsed count must still enforce the cap.
+        let points = "<a:trkpt lat=\"45\" lon=\"0\"/>".repeat(60_000);
+        let xml = format!(
+            r#"<gpx version="1.1" xmlns:a="http://www.topografix.com/GPX/1/1"><trk><trkseg>{points}</trkseg></trk></gpx>"#
+        );
+        let err = parse_and_sanitize_gpx(&xml).unwrap_err();
+        assert!(
+            matches!(err, GpxError::TooManyVertices { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn sanitize_text_strips_bidi_and_zero_width_characters() {
+        let sneaky = "trai\u{202E}l\u{200B}name\u{FEFF}";
+        let cleaned = sanitize_text(sneaky).expect("printable text remains");
+        assert!(!cleaned.contains('\u{202E}'));
+        assert!(!cleaned.contains('\u{200B}'));
+        assert!(!cleaned.contains('\u{FEFF}'));
+        assert_eq!(cleaned, "trailname");
+
+        // Text made entirely of hidden characters is dropped, not kept.
+        assert_eq!(sanitize_text("\u{200B}\u{202E}\u{FEFF}"), None);
+    }
+
     /// ~1.1 km straight track at the equator; ~110 m per point.
     fn synthetic_track() -> Vec<TrackPoint> {
         (0..=10)
@@ -442,43 +587,188 @@ mod tests {
     fn privacy_trim_trims_300m_from_both_ends() {
         let mut track = synthetic_track();
         // 11 points, ~111 m apart, ~1113 m total: 300 m off each end keeps
-        // the 5 interior points (indices 3..=7).
-        apply_privacy_trim(&mut track, 300.0, 300.0, false);
-        assert_eq!(track.len(), 5, "3 points trimmed at each end");
+        // the 5 interior points plus the two interpolated cut points.
+        apply_privacy_trim(&mut track, 300.0, 300.0, true).expect("trim");
+        assert_eq!(track.len(), 7, "5 interior + 2 cut points");
+        // First retained point is the cut 300 m from the original start.
+        let start_cut_lon = 300.0 / M_PER_DEG_EQ;
+        let end_cut_lon = (10.0 * M_PER_DEG_EQ / 1000.0 - 300.0) / M_PER_DEG_EQ;
         assert!(
-            (track[0].coord.lon - 0.003).abs() < 1e-9,
-            "first retained lon {}",
+            (track[0].coord.lon - start_cut_lon).abs() < 1e-8,
+            "first cut lon {}",
             track[0].coord.lon
         );
         assert!(
-            (track[track.len() - 1].coord.lon - 0.007).abs() < 1e-9,
-            "last retained lon {}",
+            (track[track.len() - 1].coord.lon - end_cut_lon).abs() < 1e-8,
+            "last cut lon {}",
             track[track.len() - 1].coord.lon
         );
-        // Timestamps preserved when not stripping.
-        assert!(track[0].time_unix_s.is_some());
+        // Timestamps stripped, elapsed seconds from the first retained point.
+        assert!(track[0].time_unix_s.is_none());
+        assert_eq!(track[0].elapsed_s, Some(0.0));
+    }
+
+    #[test]
+    fn privacy_trim_keeps_timestamps_when_not_stripping() {
+        let mut track = synthetic_track();
+        apply_privacy_trim(&mut track, 300.0, 300.0, false).expect("trim");
+        // track[0] is the interpolated start cut (no timestamp of its own);
+        // the original points keep theirs.
+        assert!(track[1].time_unix_s.is_some());
+        assert!(track.iter().all(|p| p.elapsed_s.is_none()));
+    }
+
+    #[test]
+    fn privacy_trim_cuts_the_line_at_exact_trim_distances() {
+        let mut track = synthetic_track();
+        // 220 m from each end lands between points (spacing ~111 m): the
+        // cut must interpolate new boundary points instead of re-adding the
+        // neighbouring original ones.
+        apply_privacy_trim(&mut track, 220.0, 220.0, true).expect("trim");
+        assert_eq!(track.len(), 9, "2 interpolated cuts + 7 interior");
+        // First retained point sits 220 m from the original start.
+        let expected_lon = 220.0 / M_PER_DEG_EQ;
+        assert!(
+            (track[0].coord.lon - expected_lon).abs() < 1e-8,
+            "first cut lon {} expected {expected_lon}",
+            track[0].coord.lon
+        );
     }
 
     #[test]
     fn privacy_trim_strips_timestamps_to_elapsed_seconds() {
         let mut track = synthetic_track();
-        apply_privacy_trim(&mut track, 220.0, 220.0, true);
+        apply_privacy_trim(&mut track, 220.0, 220.0, true).expect("trim");
         assert!(track.iter().all(|p| p.time_unix_s.is_none()));
         assert_eq!(track[0].elapsed_s, Some(0.0));
+        // Points are 60 s apart; the last retained point (the interpolated
+        // end cut) is ~6.04 spacings after the first.
         let last = track.last().unwrap();
         assert!(
-            last.elapsed_s.unwrap() > 500.0 && last.elapsed_s.unwrap() < 900.0,
+            (last.elapsed_s.unwrap() - 360.0).abs() < 5.0,
             "last elapsed {}",
             last.elapsed_s.unwrap()
         );
+        // Elapsed seconds must be seconds, not cumulative meters (the two
+        // are numerically very different here).
+        assert!(last.elapsed_s.unwrap() < 500.0, "elapsed in seconds");
     }
 
     #[test]
-    fn privacy_trim_handles_over_trim_gracefully() {
+    fn privacy_trim_rejects_over_trim() {
         let mut track = synthetic_track();
-        apply_privacy_trim(&mut track, 10_000.0, 10_000.0, true);
-        assert!(track.len() >= 2, "at least two points survive");
-        assert!(track.iter().all(|p| p.time_unix_s.is_none()));
+        let err = apply_privacy_trim(&mut track, 10_000.0, 10_000.0, true).unwrap_err();
+        assert!(
+            matches!(err, GpxError::TrimExceedsTrack { .. }),
+            "got {err:?}"
+        );
+        // The track is left untouched on failure.
+        assert_eq!(track.len(), 11);
+    }
+
+    #[test]
+    fn privacy_trim_drops_endpoints_and_nearby_loop_points() {
+        // Three-point track: 0 m, 5.5 km, 11 km. With 500 m trims the first
+        // and last points must be gone (the old fallback re-added them).
+        let mut track = vec![
+            TrackPoint {
+                coord: Coord { lat: 0.0, lon: 0.0 },
+                elevation_m: None,
+                time_unix_s: Some(1_750_000_000),
+                elapsed_s: None,
+            },
+            TrackPoint {
+                coord: Coord {
+                    lat: 0.0,
+                    lon: 0.0495,
+                },
+                elevation_m: None,
+                time_unix_s: Some(1_750_000_600),
+                elapsed_s: None,
+            },
+            TrackPoint {
+                coord: Coord {
+                    lat: 0.0,
+                    lon: 0.099,
+                },
+                elevation_m: None,
+                time_unix_s: Some(1_750_001_200),
+                elapsed_s: None,
+            },
+        ];
+        apply_privacy_trim(&mut track, 500.0, 500.0, true).expect("trim");
+        assert_eq!(track.len(), 3, "two cut points plus the middle point");
+        for point in &track {
+            assert_ne!(point.coord.lon, 0.0, "start point must be gone");
+            assert_ne!(point.coord.lon, 0.099, "end point must be gone");
+            assert!(point.time_unix_s.is_none());
+        }
+        assert_eq!(track[0].elapsed_s, Some(0.0));
+
+        // A loop that passes 6.8 m from its start mid-track must lose that
+        // point too: it lies within the start trim radius of the original
+        // first point, even though it is ~4 km along the track.
+        let start = Coord { lat: 0.0, lon: 0.0 };
+        let north = |meters: f64| 0.0 + meters / 111_320.0;
+        let mut loop_track = vec![
+            // Start at home...
+            TrackPoint {
+                coord: start,
+                elevation_m: None,
+                time_unix_s: Some(0),
+                elapsed_s: None,
+            },
+            // ...walk 2 km out...
+            TrackPoint {
+                coord: Coord {
+                    lat: north(2_000.0),
+                    lon: 0.0,
+                },
+                elevation_m: None,
+                time_unix_s: Some(600),
+                elapsed_s: None,
+            },
+            // ...loop back to within 6.8 m of the start...
+            TrackPoint {
+                coord: Coord {
+                    lat: north(6.8),
+                    lon: 0.0,
+                },
+                elevation_m: None,
+                time_unix_s: Some(1_200),
+                elapsed_s: None,
+            },
+            // ...and finish 2 km east.
+            TrackPoint {
+                coord: Coord {
+                    lat: 0.0,
+                    lon: 2_000.0 / 111_320.0,
+                },
+                elevation_m: None,
+                time_unix_s: Some(1_800),
+                elapsed_s: None,
+            },
+        ];
+        apply_privacy_trim(&mut loop_track, 500.0, 500.0, true).expect("trim");
+        // The point 6.8 m from the start is not in the retained set.
+        assert!(loop_track
+            .iter()
+            .all(|p| (p.coord.lat - north(6.8)).abs() > 1e-9));
+    }
+
+    #[test]
+    fn privacy_trim_errors_on_single_point_track() {
+        let mut track = vec![TrackPoint {
+            coord: Coord { lat: 0.0, lon: 0.0 },
+            elevation_m: None,
+            time_unix_s: Some(0),
+            elapsed_s: None,
+        }];
+        let err = apply_privacy_trim(&mut track, 300.0, 300.0, true).unwrap_err();
+        assert!(
+            matches!(err, GpxError::TrimExceedsTrack { .. }),
+            "got {err:?}"
+        );
     }
 
     #[test]
