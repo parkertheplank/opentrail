@@ -182,7 +182,10 @@ impl RoutingProfile {
     /// Relative cost multiplier for a SAC scale under this profile.
     pub fn sac_factor(self, s: SacScale) -> f64 {
         let level = match s {
-            SacScale::Unknown => 1.5,
+            // Untagged ways carry no SAC information; treating them as
+            // neutral (1.0) keeps them comparable to tagged T1 trails
+            // instead of silently penalizing every unmapped path.
+            SacScale::Unknown => 1.0,
             SacScale::T1Hiking => 1.0,
             SacScale::T2MountainHiking => 1.3,
             SacScale::T3Demanding => 1.8,
@@ -386,6 +389,11 @@ impl TrailGraph {
     /// graph degrades to its biggest component instead of to nothing. Runs in
     /// O(nodes + edges) with two depth-first passes, safe for graphs of
     /// several hundred thousand nodes.
+    ///
+    /// Note that kept nodes retain their original [`TrailNode::id`] (the
+    /// stable OSM id): after pruning, `node.id` is deliberately *not* the
+    /// node's index in the pruned graph — the index is the position in
+    /// `nodes()`, while `id` preserves provenance.
     pub fn prune_small_islands(&self, min_nodes: usize) -> TrailGraph {
         let labels = self.component_labels();
         let component_count = labels.iter().copied().max().map_or(0, |m| m + 1) as usize;
@@ -796,55 +804,7 @@ fn profile_edge_weight(profile: RoutingProfile, edge: &TrailEdge) -> u32 {
 
 impl TrailRouter for FastPathsRouter {
     fn snap_point(&self, coord: Coord, max_distance_m: f64) -> Result<SnappedPoint, RouterError> {
-        if !coord.is_valid() {
-            return Err(RouterError::SnapFailed {
-                lat: coord.lat,
-                lon: coord.lon,
-                max_distance_m,
-            });
-        }
-        // Walk candidates from nearest to farthest. The nearest candidate can
-        // sit on a tiny disconnected trail fragment (seen in the Washington DC
-        // OSM extract: "no connected route" after snapping to an orphaned
-        // trail stub), so prefer the first candidate that belongs to the
-        // largest connected component of the graph. Candidates beyond
-        // `max_distance_m` are skipped; iteration order is distance-ascending,
-        // so the scan can stop at the first out-of-range candidate.
-        let mut fallback: Option<&SnapNode> = None;
-        for candidate in self.rtree.nearest_neighbor_iter([coord.lon, coord.lat]) {
-            let distance = candidate.coord.distance_m(coord);
-            if distance > max_distance_m {
-                break;
-            }
-            if fallback.is_none() {
-                fallback = Some(candidate);
-            }
-            if self.component_of[candidate.index as usize] == self.main_component {
-                return Ok(SnappedPoint {
-                    node: candidate.index,
-                    coord: candidate.coord,
-                    original: coord,
-                    distance_m: distance,
-                });
-            }
-        }
-        // No main-component node in range: fall back to the nearest in-range
-        // candidate regardless of component. Regional graphs may legitimately
-        // contain more than one disconnected trail network, and local
-        // (endpoint-to-endpoint) snapping still works there.
-        match fallback {
-            Some(candidate) => Ok(SnappedPoint {
-                node: candidate.index,
-                coord: candidate.coord,
-                original: coord,
-                distance_m: candidate.coord.distance_m(coord),
-            }),
-            None => Err(RouterError::SnapFailed {
-                lat: coord.lat,
-                lon: coord.lon,
-                max_distance_m,
-            }),
-        }
+        self.snap_point_with(coord, max_distance_m, SnapMode::PreferMainComponent)
     }
 
     fn route_between(
@@ -853,9 +813,63 @@ impl TrailRouter for FastPathsRouter {
         to: Coord,
         profile: RoutingProfile,
     ) -> Result<SnappedRoute, RouterError> {
-        let start = self.snap_point(from, Self::ROUTE_SNAP_MAX_M)?;
-        let end = self.snap_point(to, Self::ROUTE_SNAP_MAX_M)?;
+        // First attempt: snap both endpoints to their genuinely nearest
+        // nodes and route between them. This serves users standing on a
+        // smaller (but still connected) trail network, which the
+        // main-component preference below would steal from them.
+        if let (Ok(start), Ok(end)) = (
+            self.snap_point_with(from, Self::ROUTE_SNAP_MAX_M, SnapMode::Nearest),
+            self.snap_point_with(to, Self::ROUTE_SNAP_MAX_M, SnapMode::Nearest),
+        ) {
+            match self.build_route(start, end, profile) {
+                Ok(route) => return Ok(route),
+                // The nearest-node endpoints are not connected (or one is an
+                // orphaned fragment): retry with the main-component
+                // preference so a tap near a tiny isolated fragment still
+                // finds the connected network within range.
+                Err(RouterError::NoRoute { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
 
+        // Second attempt: prefer the largest connected component, falling
+        // back to the nearest in-range candidate when no main-component node
+        // is within range (regional graphs may contain more than one
+        // disconnected network, and local endpoint-to-endpoint snapping
+        // still works there).
+        let start =
+            self.snap_point_with(from, Self::ROUTE_SNAP_MAX_M, SnapMode::PreferMainComponent)?;
+        let end =
+            self.snap_point_with(to, Self::ROUTE_SNAP_MAX_M, SnapMode::PreferMainComponent)?;
+        self.build_route(start, end, profile)
+    }
+
+    fn bounds(&self) -> BoundingBox {
+        self.graph.bbox
+    }
+}
+
+/// Snapping preference for [`FastPathsRouter::snap_point_with`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SnapMode {
+    /// Snap to the nearest node in range, regardless of connectivity.
+    Nearest,
+    /// Snap to the nearest node of the largest connected component in range;
+    /// fall back to the nearest node of any component when none qualifies.
+    PreferMainComponent,
+}
+
+/// Approximate meters per degree of latitude (mean WGS84 meridian degree).
+const M_PER_DEG_LAT: f64 = 111_320.0;
+
+impl FastPathsRouter {
+    /// Builds and routes over the path between two already-snapped endpoints.
+    fn build_route(
+        &self,
+        start: SnappedPoint,
+        end: SnappedPoint,
+        profile: RoutingProfile,
+    ) -> Result<SnappedRoute, RouterError> {
         if start.node == end.node {
             return Ok(SnappedRoute {
                 from: start,
@@ -952,8 +966,92 @@ impl TrailRouter for FastPathsRouter {
         })
     }
 
-    fn bounds(&self) -> BoundingBox {
-        self.graph.bbox
+    /// Conservative degree-space search window around `coord` that contains
+    /// every node within `max_distance_m` great-circle meters.
+    ///
+    /// Latitude degrees shrink only toward the poles, so the latitude bound
+    /// is simply `max_distance_m / M_PER_DEG_LAT`; longitude degrees shrink
+    /// by `cos(lat)`, so the bound divides by the (clamped, hence never
+    /// underestimated) cosine. Candidates in this window can still be
+    /// farther than `max_distance_m` in metric distance (the window corner),
+    /// so each candidate is re-checked in meters before acceptance; but no
+    /// in-range candidate can lie outside the window.
+    fn snap_window(coord: Coord, max_distance_m: f64) -> AABB<[f64; 2]> {
+        let dlat = max_distance_m / M_PER_DEG_LAT;
+        let cos = coord.lat.to_radians().cos().abs().max(0.01);
+        let dlon = max_distance_m / (M_PER_DEG_LAT * cos);
+        AABB::from_corners(
+            [
+                (coord.lon - dlon).max(-180.0),
+                (coord.lat - dlat).max(-90.0),
+            ],
+            [(coord.lon + dlon).min(180.0), (coord.lat + dlat).min(90.0)],
+        )
+    }
+
+    /// Snaps `coord` to the trail-graph node within `max_distance_m`,
+    /// applying `mode`.
+    ///
+    /// The search is bounded in degrees (see
+    /// [`FastPathsRouter::snap_window`]) and every candidate inside the
+    /// window is compared in metric meters — the R*-tree orders candidates
+    /// by *squared degrees*, which is not a metric ordering, so the earlier
+    /// early-exit-on-metric-distance loop was unsound at high latitudes.
+    fn snap_point_with(
+        &self,
+        coord: Coord,
+        max_distance_m: f64,
+        mode: SnapMode,
+    ) -> Result<SnappedPoint, RouterError> {
+        if !coord.is_valid() {
+            return Err(RouterError::SnapFailed {
+                lat: coord.lat,
+                lon: coord.lon,
+                max_distance_m,
+            });
+        }
+        let window = Self::snap_window(coord, max_distance_m);
+        let mut nearest: Option<SnappedPoint> = None;
+        let mut nearest_main: Option<SnappedPoint> = None;
+        for candidate in self.rtree.locate_in_envelope_intersecting(window) {
+            let distance = candidate.coord.distance_m(coord);
+            if distance > max_distance_m {
+                continue;
+            }
+            let snapped = SnappedPoint {
+                node: candidate.index,
+                coord: candidate.coord,
+                original: coord,
+                distance_m: distance,
+            };
+            if nearest
+                .as_ref()
+                .is_none_or(|best| distance < best.distance_m)
+            {
+                nearest = Some(snapped);
+            }
+            if self.component_of[candidate.index as usize] == self.main_component
+                && nearest_main
+                    .as_ref()
+                    .is_none_or(|best| distance < best.distance_m)
+            {
+                nearest_main = Some(snapped);
+            }
+        }
+        match mode {
+            SnapMode::Nearest => nearest.ok_or(RouterError::SnapFailed {
+                lat: coord.lat,
+                lon: coord.lon,
+                max_distance_m,
+            }),
+            SnapMode::PreferMainComponent => {
+                nearest_main.or(nearest).ok_or(RouterError::SnapFailed {
+                    lat: coord.lat,
+                    lon: coord.lon,
+                    max_distance_m,
+                })
+            }
+        }
     }
 }
 
@@ -1395,5 +1493,141 @@ mod tests {
             .expect("trivial route");
         assert_eq!(route.distance_m, 0.0);
         assert_eq!(route.nodes.len(), 1);
+    }
+
+    /// At 60°N one degree of longitude spans ~55.7 km while one degree of
+    /// latitude spans ~111.3 km, so squared-degree ordering and metric
+    /// ordering disagree: 250 m east is 0.00449° of longitude (larger in
+    /// squared degrees) while 445 m north is 0.00399° of latitude.
+    ///
+    /// Trail A:  E(0) -- E2(1)      (E is 250 m east of the query point)
+    /// Trail B:  N(2) -- N2(3)      (N is 445 m north of the query point)
+    fn high_latitude_two_trails() -> TrailGraph {
+        let at = |lat: f64, lon: f64| TrailNode {
+            id: 0,
+            lat,
+            lon,
+            ele_m: f32::NAN,
+        };
+        let lat = 60.0;
+        let east_of_query = 250.0 / (111_320.0 * 60f64.to_radians().cos());
+        let north_of_query = 445.0 / 111_320.0;
+        let nodes = vec![
+            at(lat, east_of_query),                // 0: E, 250 m east
+            at(lat, east_of_query + 0.004),        // 1: E2
+            at(lat + north_of_query, 0.0),         // 2: N, 445 m north
+            at(lat + north_of_query + 0.002, 0.0), // 3: N2
+        ];
+        let mk = |from: u32, to: u32| TrailEdge {
+            from,
+            to,
+            distance_m: 300.0,
+            gain_m: 0.0,
+            loss_m: 0.0,
+            surface: Surface::Dirt,
+            sac_scale: SacScale::T1Hiking,
+        };
+        TrailGraph::new(nodes, vec![mk(0, 1), mk(2, 3)]).expect("valid graph")
+    }
+
+    #[test]
+    fn snapping_compares_candidates_in_meters_not_squared_degrees() {
+        let router = FastPathsRouter::new(high_latitude_two_trails());
+        let query = Coord {
+            lat: 60.0,
+            lon: 0.0,
+        };
+
+        // 250 m east is in range; the 445 m north node is not. The old
+        // squared-degree-ordered loop broke on the metric distance as soon
+        // as it met the (earlier-in-degree-order) northern node and failed
+        // entirely.
+        let snapped = router.snap_point(query, 300.0).expect("snap");
+        assert_eq!(snapped.node, 0, "must snap to the 250 m east node");
+        assert!(snapped.distance_m < 260.0, "{}", snapped.distance_m);
+
+        // With a 500 m limit both are in range and the *metric* nearest
+        // (east, 250 m) must win over the squared-degree-nearest (north).
+        let snapped = router.snap_point(query, 500.0).expect("snap");
+        assert_eq!(snapped.node, 0, "metric nearest must win");
+    }
+
+    #[test]
+    fn route_between_prefers_nearest_snapping_on_a_smaller_component() {
+        // Main network (nodes 0..6, the junction graph) plus a small
+        // two-node component (7 -- 8) whose first node the user is standing
+        // on (0 m away).
+        let at = |lon: f64, lat: f64| TrailNode {
+            id: 0,
+            lat,
+            lon,
+            ele_m: f32::NAN,
+        };
+        let lat = 45.0;
+        let nodes = vec![
+            at(-0.004, lat),      // 0
+            at(-0.002, lat),      // 1
+            at(0.0, lat),         // 2 (junction)
+            at(0.002, lat),       // 3
+            at(0.004, lat),       // 4
+            at(0.0, 44.998),      // 5
+            at(0.0, 45.002),      // 6
+            at(-0.0045, 44.9995), // 7 (small component)
+            at(-0.0045, 44.9990), // 8
+        ];
+        let edges = vec![
+            edge(0, 1),
+            edge(1, 2),
+            edge(2, 3),
+            edge(3, 4),
+            edge(2, 5),
+            edge(2, 6),
+            edge(7, 8),
+        ];
+        let router = FastPathsRouter::new(TrailGraph::new(nodes, edges).expect("valid graph"));
+
+        // Both endpoints on the small component: the route exists there and
+        // must not be stolen by the larger component ("NoRoute" was the old
+        // failure).
+        let route = router
+            .route_between(
+                Coord {
+                    lat: 44.9995,
+                    lon: -0.0045,
+                },
+                Coord {
+                    lat: 44.9990,
+                    lon: -0.0045,
+                },
+                RoutingProfile::Hiking,
+            )
+            .expect("route on the small component");
+        assert!(
+            route.nodes.iter().all(|&n| n == 7 || n == 8),
+            "route stayed on the small component: {:?}",
+            route.nodes
+        );
+
+        // The original fragment problem stays fixed: a query near the small
+        // fragment with a main-component destination still routes, via the
+        // main component.
+        let route = router
+            .route_between(
+                Coord {
+                    lat: 44.9995,
+                    lon: -0.0045,
+                },
+                Coord {
+                    lat: 45.002,
+                    lon: 0.0,
+                },
+                RoutingProfile::Hiking,
+            )
+            .expect("route via main component");
+        assert!(
+            route.nodes.contains(&6),
+            "reached the main component: {:?}",
+            route.nodes
+        );
     }
 }
