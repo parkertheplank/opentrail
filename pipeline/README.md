@@ -59,9 +59,16 @@ Accepts GeoJSON or shapefile inputs (PAD-US; BLM Surface Management Agency when
 supplied) and produces one vector layer named **`public-lands`** whose features
 carry the agency/type, unit name, and source unit id used by the app's
 tap-to-inspect panel. Properties kept are controlled by `LAND_PROPERTIES`
-(default: `unit_name,unit_id,agency,type,manager,management_type,ownership_type,gap_status`;
-set the raw PAD-US field names — `Unit_Nm,P_ID,Mang_Nm,Mang_Typ,Own_Nm,Own_Typ,GAP_Sts`
-— when feeding unprocessed PAD-US GeoJSON).
+(default: `unit_name,unit_id,agency,type,manager,management_type,ownership_type,gap_status`).
+
+The app (`app/flutter/lib/lands/land_regulations.dart`) reads agency ids from
+`agency`/`agency_id`/`type`/`mgrs_type`/`own_type` and the unit name from
+`unit_name`/`unit`/`name`/`park_name`/`forest_name`. Tippecanoe cannot rename
+properties, so raw PAD-US GeoJSON must be renamed to those names first —
+`build_lands.sh`'s header documents the PAD-US column mapping
+(`Unit_Nm`→`unit_name`, `Mang_Typ`→`mgrs_type`, `Mang_Nm`→`agency` with values
+normalized to ruleset agency ids, `Own_Typ`→`own_type`, `GAP_Sts`→`gap_status`)
+and gives a ready-to-use `jq` rename filter.
 
 Zoom 0–12 tippecanoe settings, and why:
 
