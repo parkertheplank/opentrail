@@ -1,0 +1,226 @@
+# OpenTrail hiking vector basemap — a Planetiler custom-map schema.
+#
+# Builds `base.pmtiles` from one OSM PBF extract with only what an offline
+# hiking map needs: trails and context roads, water, peaks, park and boundary
+# polygons, and place labels. OSM-only (no external downloads), standard
+# Planetiler CLI flags:
+#
+#   docker run --rm -v "$OUT_DIR":/data ghcr.io/onthegomap/planetiler:0.11.2 \
+#     custom --schema=/data/opentrail-hiking.yml \
+#            --osm_path=/data/region.osm.pbf \
+#            --output=/data/base.pmtiles --min-zoom=0 --max-zoom=12
+#
+# Contour lines are intentionally not in this schema: terrain comes from the
+# separate Terrarium `dem.pmtiles` pack (see `build-dem`), which MapLibre
+# renders as hillshade/3D terrain instead of vector contour lines.
+#
+# Format reference: planetiler-custommap YAML schema
+# (https://github.com/onthegomap/planetiler/tree/main/planetiler-custommap).
+
+schema_name: OpenTrail hiking basemap
+schema_description: Minimal hiking-focused vector basemap for OpenTrail offline packs.
+attribution: '<a href="https://www.openstreetmap.org/copyright" target="_blank">&copy; OpenStreetMap contributors</a>'
+
+args:
+  osm_path:
+    description: Path to the local OSM PBF extract to build from
+    default: /data/input.osm.pbf
+
+sources:
+  osm:
+    type: osm
+    local_path: '${ args.osm_path }'
+
+layers:
+
+  # Trails and other walkable ways, the core of the hiking map.
+  - id: trails
+    features:
+      - source: osm
+        geometry: line
+        min_zoom: 12
+        include_when:
+          highway:
+            - path
+            - footway
+            - steps
+            - track
+            - bridleway
+            - cycleway
+            - pedestrian
+        attributes:
+          - key: kind
+            type: match_value
+          - key: name
+          - key: ref
+          - key: surface
+          - key: sac_scale
+          - key: trail_visibility
+          - key: tracktype
+          - key: bridge
+          - key: tunnel
+          - key: inclination
+
+  # Context roads (drivable ways) so trails can be oriented on the map.
+  - id: roads
+    features:
+      - source: osm
+        geometry: line
+        min_zoom:
+          default_value: 12
+          overrides:
+            6:
+              highway: [motorway, motorway_link, trunk, trunk_link]
+            8:
+              highway: [primary, primary_link, secondary, secondary_link]
+            10:
+              highway: [tertiary, tertiary_link, unclassified, residential]
+        include_when:
+          highway:
+            - motorway
+            - motorway_link
+            - trunk
+            - trunk_link
+            - primary
+            - primary_link
+            - secondary
+            - secondary_link
+            - tertiary
+            - tertiary_link
+            - unclassified
+            - residential
+            - living_street
+            - service
+        attributes:
+          - key: kind
+            type: match_value
+          - key: name
+          - key: ref
+          - key: bridge
+          - key: tunnel
+
+  # Water bodies (lakes, rivers as areas, reservoirs, glaciers).
+  - id: water
+    features:
+      - source: osm
+        geometry: polygon
+        min_zoom: 6
+        include_when:
+          natural: [water, glacier]
+          waterway: [riverbank, dock]
+          landuse: [reservoir, basin]
+        attributes:
+          - key: kind
+            type: match_value
+          - key: name
+
+  # Waterways (rivers, streams, ditches) as lines.
+  - id: waterway
+    features:
+      - source: osm
+        geometry: line
+        min_zoom:
+          default_value: 13
+          overrides:
+            9:
+              waterway: [river, canal]
+        include_when:
+          waterway: [river, canal, stream, ditch]
+        attributes:
+          - key: kind
+            type: match_value
+          - key: name
+          - key: tunnel
+          - key: bridge
+
+  # Summits and saddles with elevation.
+  - id: peaks
+    features:
+      - source: osm
+        geometry: point
+        min_zoom: 11
+        include_when:
+          natural: [peak, volcano, saddle]
+        attributes:
+          - key: kind
+            type: match_value
+          - key: name
+          - key: ele
+          - key: prominence
+
+  # Parks, reserves, forests and other protected/recreation polygons.
+  - id: park
+    features:
+      - source: osm
+        geometry: polygon
+        min_zoom:
+          default_value: 9
+          overrides:
+            7:
+              boundary: [national_park, protected_area]
+              leisure: [nature_reserve]
+        include_when:
+          leisure: [park, nature_reserve, garden, playground]
+          boundary: [national_park, protected_area]
+          landuse: [forest, recreation_ground, village_green]
+        attributes:
+          - key: kind
+            type: match_value
+          - key: name
+
+  # Administrative boundaries (country and state lines).
+  - id: boundary
+    features:
+      - source: osm
+        geometry: line
+        min_zoom:
+          default_value: 7
+          overrides:
+            0:
+              admin_level: 2
+        include_when:
+          __all__:
+            - boundary: administrative
+            - admin_level: [2, 4]
+        attributes:
+          - key: admin_level
+            type: integer
+          - key: name
+          - key: maritime
+            type: boolean
+            value: true
+            include_when:
+              maritime: __any__
+            else: false
+
+  # Place labels (settlements).
+  - id: place
+    features:
+      - source: osm
+        geometry: point
+        min_zoom:
+          default_value: 10
+          overrides:
+            6:
+              place: [city, town]
+        include_when:
+          place:
+            - city
+            - town
+            - village
+            - hamlet
+            - suburb
+            - quarter
+            - neighbourhood
+            - isolated_dwelling
+            - farm
+            - locality
+            - island
+        exclude_when:
+          name: ''
+        attributes:
+          - key: kind
+            type: match_value
+          - key: name
+          - key: population
+            type: integer

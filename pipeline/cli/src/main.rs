@@ -3,6 +3,8 @@
 //! Subcommands:
 //! - `build-otg`: OSM PBF extract → `.otg` trail-snapping graph.
 //! - `inspect-otg`: print graph stats and optionally test snap+route.
+//! - `build-catalog`: OSM PBF extract → offline trail catalog SQLite.
+//! - `build-dem`: GeoTIFF → Terrarium-encoded DEM PMTiles.
 //! - `keygen`: generate an Ed25519 manifest signing keypair.
 //! - `sign-manifest`: hash pack files and emit a signed `manifest.json`.
 //! - `verify-manifest`: verify a signed manifest against a public key.
@@ -22,6 +24,7 @@ use opentrail_core::manifest::{
 use opentrail_core::{
     BoundingBox, Coord, FastPathsRouter, RoutingProfile, TrailGraph, TrailRouter,
 };
+use opentrail_pipeline::{catalog_build, dem_build};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -29,7 +32,7 @@ use sha2::{Digest, Sha256};
 #[command(
     name = "opentrail-pipeline",
     version,
-    about = "OpenTrail data pipeline: trail-graph builds, inspection, and signed pack manifests"
+    about = "OpenTrail data pipeline: trail-graph builds, catalog, DEM packs, inspection, and signed pack manifests"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -46,6 +49,35 @@ enum Command {
         /// Output `.otg` file.
         #[arg(long)]
         output: PathBuf,
+    },
+    /// Build the offline trail catalog SQLite from an OSM PBF extract.
+    BuildCatalog {
+        /// Input OSM PBF file.
+        #[arg(long)]
+        input: PathBuf,
+        /// Output `catalog.sqlite` file.
+        #[arg(long)]
+        output: PathBuf,
+        /// Drop routes shorter than this (meters).
+        #[arg(long, default_value_t = 500.0)]
+        min_distance_m: f64,
+    },
+    /// Build a Terrarium DEM PMTiles pack from a GeoTIFF.
+    ///
+    /// The input must be a single-CRS raster in EPSG:4326 or EPSG:3857.
+    BuildDem {
+        /// Input GeoTIFF elevation raster.
+        #[arg(long)]
+        input: PathBuf,
+        /// Output `dem.pmtiles` file.
+        #[arg(long)]
+        output: PathBuf,
+        /// Lowest tile zoom to build.
+        #[arg(long, default_value_t = 0)]
+        min_zoom: u8,
+        /// Highest tile zoom to build.
+        #[arg(long, default_value_t = 12)]
+        max_zoom: u8,
     },
     /// Print stats for a `.otg` graph, optionally testing snap + route.
     InspectOtg {
@@ -97,6 +129,17 @@ enum Command {
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::BuildOtg { input, output } => cmd_build_otg(&input, &output),
+        Command::BuildCatalog {
+            input,
+            output,
+            min_distance_m,
+        } => cmd_build_catalog(&input, &output, min_distance_m),
+        Command::BuildDem {
+            input,
+            output,
+            min_zoom,
+            max_zoom,
+        } => cmd_build_dem(&input, &output, min_zoom, max_zoom),
         Command::InspectOtg { input, from, to } => cmd_inspect_otg(&input, from, to),
         Command::Keygen { out_dir } => cmd_keygen(&out_dir),
         Command::SignManifest {
@@ -134,6 +177,35 @@ fn cmd_build_otg(input: &Path, output: &Path) -> ExitCode {
     }
     println!("wrote {}", output.display());
     ExitCode::SUCCESS
+}
+
+fn cmd_build_catalog(input: &Path, output: &Path, min_distance_m: f64) -> ExitCode {
+    match catalog_build::build_catalog(input, output, min_distance_m) {
+        Ok(stats) => {
+            println!(
+                "catalog: {} hiking relation(s): {} written, {} unassemblable, {} below {min_distance_m:.0} m",
+                stats.relations_total, stats.routes_written, stats.skipped_unassemblable,
+                stats.skipped_too_short
+            );
+            println!("wrote {}", output.display());
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
+}
+
+fn cmd_build_dem(input: &Path, output: &Path, min_zoom: u8, max_zoom: u8) -> ExitCode {
+    match dem_build::build_dem(input, output, min_zoom, max_zoom) {
+        Ok(stats) => {
+            println!(
+                "dem: {} Terrarium tile(s) for zoom {}-{}",
+                stats.tiles_written, stats.min_zoom, stats.max_zoom
+            );
+            println!("wrote {}", output.display());
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
 }
 
 fn graph_bounds(graph: &TrailGraph) -> BoundingBox {

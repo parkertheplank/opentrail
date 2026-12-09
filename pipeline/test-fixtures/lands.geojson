@@ -1,0 +1,56 @@
+{
+  "type": "FeatureCollection",
+  "name": "public-lands-fixture",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "unit_name": "Fixture National Forest",
+        "unit_id": "FIX-NF-001",
+        "agency": "USFS",
+        "type": "national_forest",
+        "manager": "US Forest Service",
+        "management_type": "federal",
+        "ownership_type": "public",
+        "gap_status": "1"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [-77.05, 38.90],
+            [-77.02, 38.90],
+            [-77.02, 38.93],
+            [-77.05, 38.93],
+            [-77.05, 38.90]
+          ]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {
+        "unit_name": "Fixture BLM District",
+        "unit_id": "FIX-BLM-002",
+        "agency": "BLM",
+        "type": "surface_management_agency",
+        "manager": "Bureau of Land Management",
+        "management_type": "federal",
+        "ownership_type": "public",
+        "gap_status": "2"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [-77.01, 38.90],
+            [-76.98, 38.90],
+            [-76.98, 38.93],
+            [-77.01, 38.93],
+            [-77.01, 38.90]
+          ]
+        ]
+      }
+    }
+  ]
+}

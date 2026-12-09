@@ -5,6 +5,7 @@
 #   1. Download a small OSM PBF region extract (Geofabrik).
 #   2. Build base.pmtiles vector basemap with Planetiler (Docker).
 #   3. Build trails.otg trail-snapping graph with the local Rust CLI.
+#   3b. Build catalog.sqlite offline trail catalog with the local Rust CLI.
 #   4. Inspect the trail graph.
 #   5. keygen + sign-manifest + verify-manifest (Ed25519-signed pack manifest).
 #
@@ -57,6 +58,11 @@ cargo run --release -p opentrail-pipeline -- build-otg \
   --input "$PBF" \
   --output "$OTG"
 
+echo "== Stage 3b: Rust CLI -> catalog.sqlite (trail catalog) =="
+cargo run --release -p opentrail-pipeline -- build-catalog \
+  --input "$PBF" \
+  --output "$OUT_DIR/catalog.sqlite"
+
 echo "== Stage 4: inspect trail graph =="
 cargo run --release -p opentrail-pipeline -- inspect-otg \
   --input "$OTG"
@@ -77,7 +83,8 @@ cargo run --release -p opentrail-pipeline -- verify-manifest \
 
 echo
 echo "Done. Artifacts in $OUT_DIR:"
-echo "  $PMTILES    (vector basemap, PMTiles)"
-echo "  $OTG        (trail-snapping graph)"
-echo "  $MANIFEST   (Ed25519-signed manifest)"
-echo "  $KEYS_DIR   (DO NOT COMMIT - private signing key)"
+echo "  $PMTILES        (vector basemap, PMTiles)"
+echo "  $OTG            (trail-snapping graph)"
+echo "  $OUT_DIR/catalog.sqlite (offline trail catalog)"
+echo "  $MANIFEST       (Ed25519-signed manifest)"
+echo "  $KEYS_DIR       (DO NOT COMMIT - private signing key)"
