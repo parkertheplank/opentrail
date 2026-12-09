@@ -13,6 +13,8 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use std::sync::Mutex;
 use thiserror::Error;
 
 /// Current manifest format version.
@@ -69,12 +71,54 @@ pub enum ManifestError {
     InvalidLength(String),
     #[error("signature verification failed")]
     SignatureMismatch,
+    #[error("unsupported manifest format version {0} (expected {expected})", expected = MANIFEST_FORMAT_VERSION)]
+    UnsupportedFormatVersion(u32),
+    #[error("invalid manifest entry: {0}")]
+    InvalidEntry(String),
+    #[error(
+        "no release public key is compiled into this build; manifest verification fails closed"
+    )]
+    NoReleaseKey,
     #[error("sha256 mismatch: expected {expected}, actual {actual}")]
     Sha256Mismatch { expected: String, actual: String },
     #[error("invalid expected sha256 encoding")]
     Sha256BadEncoding,
     #[error("json error: {0}")]
     Json(String),
+}
+
+/// The Ed25519 **release public key** compiled into the crate, hex-encoded
+/// (64 hex chars / 32 bytes), or `None` while no release key exists yet.
+///
+/// How the real key gets set: at release time the pipeline `keygen`
+/// subcommand produces the release signing keypair; the *public* half's hex
+/// encoding is pasted into this constant and the build is republished. The
+/// private key stays with the signing infrastructure and is never committed.
+///
+/// While this is `None`, [`verify_with_release_key`] fails closed: every
+/// verification attempt reports [`ManifestError::NoReleaseKey`] and must
+/// never pass. Binding callers have no way to supply a key of their own.
+pub const RELEASE_PUBLIC_KEY_HEX: Option<&str> = None;
+
+#[cfg(test)]
+static TEST_RELEASE_KEY: Mutex<Option<String>> = Mutex::new(None);
+
+/// Test-only seam: pins the "compiled-in" release key. Pass `None` to
+/// simulate a build without a release key.
+#[cfg(test)]
+pub(crate) fn set_release_key_for_test(hex: Option<String>) {
+    *TEST_RELEASE_KEY.lock().unwrap() = hex;
+}
+
+/// The release public key hex this build verifies against, if any.
+fn release_public_key_hex() -> Option<String> {
+    #[cfg(test)]
+    {
+        if let Some(hex) = TEST_RELEASE_KEY.lock().unwrap().clone() {
+            return Some(hex);
+        }
+    }
+    RELEASE_PUBLIC_KEY_HEX.map(|hex| hex.to_string())
 }
 
 /// Canonical bytes that are signed: the serde JSON serialization of the
@@ -85,10 +129,14 @@ pub fn canonical_payload(manifest: &PackManifest) -> Result<Vec<u8>, ManifestErr
 }
 
 /// Signs `manifest` with `signing_key`, producing a [`SignedPackManifest`].
+///
+/// The manifest is validated first ([`validate_manifest`]) so an unverifiable
+/// or malformed manifest cannot be signed into circulation.
 pub fn sign_manifest(
     manifest: PackManifest,
     signing_key: &SigningKey,
 ) -> Result<SignedPackManifest, ManifestError> {
+    validate_manifest(&manifest)?;
     let payload = canonical_payload(&manifest)?;
     let signature = signing_key.sign(&payload);
     Ok(SignedPackManifest {
@@ -98,7 +146,83 @@ pub fn sign_manifest(
     })
 }
 
+/// Validates the semantic contents of a manifest (independent of its
+/// signature):
+///
+/// * `format_version` is a known version ([`MANIFEST_FORMAT_VERSION`]);
+/// * every `sha256` is 64 lowercase hex characters;
+/// * every `size_bytes` is positive;
+/// * every `filename` is a single safe path component (non-empty, no `/` or
+///   `\`, not `.` or `..`, no control characters, at most 255 bytes);
+/// * every mirror URL (per entry and manifest-wide) is `https`.
+pub fn validate_manifest(manifest: &PackManifest) -> Result<(), ManifestError> {
+    if manifest.format_version != MANIFEST_FORMAT_VERSION {
+        return Err(ManifestError::UnsupportedFormatVersion(
+            manifest.format_version,
+        ));
+    }
+    ensure_https(&manifest.mirrors)?;
+    for entry in &manifest.entries {
+        if entry.size_bytes == 0 {
+            return Err(ManifestError::InvalidEntry(format!(
+                "pack {} declares size_bytes = 0",
+                entry.id
+            )));
+        }
+        if entry.sha256.len() != 64
+            || !entry
+                .sha256
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(ManifestError::InvalidEntry(format!(
+                "pack {} has a sha256 that is not 64 lowercase hex characters",
+                entry.id
+            )));
+        }
+        validate_filename(&entry.filename)?;
+        ensure_https(&entry.mirrors)?;
+    }
+    Ok(())
+}
+
+/// Rejects filenames that are not a single safe path component.
+fn validate_filename(filename: &str) -> Result<(), ManifestError> {
+    let bad = |why: String| Err(ManifestError::InvalidEntry(format!("filename {why}")));
+    if filename.is_empty() {
+        return bad("is empty".into());
+    }
+    if filename.len() > 255 {
+        return bad(format!("is {} bytes long (max 255)", filename.len()));
+    }
+    if filename == "." || filename == ".." {
+        return bad(format!("{filename:?} is a relative path component"));
+    }
+    if filename.contains('/') || filename.contains('\\') {
+        return bad(format!("{filename:?} contains a path separator"));
+    }
+    if filename.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return bad(format!("{filename:?} contains a control character"));
+    }
+    Ok(())
+}
+
+/// Rejects any URL that is not `https`.
+fn ensure_https(urls: &[String]) -> Result<(), ManifestError> {
+    for url in urls {
+        if !url.starts_with("https://") {
+            return Err(ManifestError::InvalidEntry(format!(
+                "mirror {url:?} is not an https URL"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Verifies a signed manifest against `verifying_key`.
+///
+/// The manifest's semantic contents are validated first; a syntactically
+/// signed but structurally invalid manifest is rejected.
 ///
 /// This only proves the manifest contents are authentic; callers must still
 /// run [`verify_sha256`] against each downloaded pack.
@@ -106,6 +230,7 @@ pub fn verify_manifest(
     signed: &SignedPackManifest,
     verifying_key: &VerifyingKey,
 ) -> Result<(), ManifestError> {
+    validate_manifest(&signed.manifest)?;
     let sig_bytes = hex::decode(&signed.signature)
         .map_err(|e| ManifestError::InvalidHex(format!("signature: {e}")))?;
     let sig = Signature::from_slice(&sig_bytes)
@@ -114,6 +239,19 @@ pub fn verify_manifest(
     verifying_key
         .verify(&payload, &sig)
         .map_err(|_| ManifestError::SignatureMismatch)
+}
+
+/// Verifies a signed manifest against the **compiled-in release public key**
+/// ([`RELEASE_PUBLIC_KEY_HEX`]).
+///
+/// The verifying key is deliberately not accepted from the caller: trust in
+/// manifests must not depend on who is asking. Fails closed with
+/// [`ManifestError::NoReleaseKey`] when the build has no release key
+/// configured.
+pub fn verify_with_release_key(signed: &SignedPackManifest) -> Result<(), ManifestError> {
+    let key_hex = release_public_key_hex().ok_or(ManifestError::NoReleaseKey)?;
+    let verifying_key = verifying_key_from_hex(&key_hex)?;
+    verify_manifest(signed, &verifying_key)
 }
 
 /// Verifies `bytes` against the expected lowercase-or-uppercase hex SHA-256.

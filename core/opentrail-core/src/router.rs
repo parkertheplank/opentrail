@@ -15,9 +15,9 @@
 //! hierarchies (`fast_paths`), weighting edges by the requested
 //! [`RoutingProfile`] (hiking / backpacking / trail running).
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Read;
+use std::sync::Mutex;
 
 use fast_paths::FastGraph;
 use rstar::{PointDistance, RTree, RTreeObject, AABB};
@@ -182,7 +182,10 @@ impl RoutingProfile {
     /// Relative cost multiplier for a SAC scale under this profile.
     pub fn sac_factor(self, s: SacScale) -> f64 {
         let level = match s {
-            SacScale::Unknown => 1.5,
+            // Untagged ways carry no SAC information; treating them as
+            // neutral (1.0) keeps them comparable to tagged T1 trails
+            // instead of silently penalizing every unmapped path.
+            SacScale::Unknown => 1.0,
             SacScale::T1Hiking => 1.0,
             SacScale::T2MountainHiking => 1.3,
             SacScale::T3Demanding => 1.8,
@@ -386,6 +389,11 @@ impl TrailGraph {
     /// graph degrades to its biggest component instead of to nothing. Runs in
     /// O(nodes + edges) with two depth-first passes, safe for graphs of
     /// several hundred thousand nodes.
+    ///
+    /// Note that kept nodes retain their original [`TrailNode::id`] (the
+    /// stable OSM id): after pruning, `node.id` is deliberately *not* the
+    /// node's index in the pruned graph — the index is the position in
+    /// `nodes()`, while `id` preserves provenance.
     pub fn prune_small_islands(&self, min_nodes: usize) -> TrailGraph {
         let labels = self.component_labels();
         let component_count = labels.iter().copied().max().map_or(0, |m| m + 1) as usize;
@@ -476,6 +484,16 @@ impl TrailGraph {
         if node_count == 0 {
             return Err(RouterError::CorruptOtg("zero nodes".into()));
         }
+        // A node record is 24 bytes (u32 id, f64 lat, f64 lon, f32 ele_m).
+        // Refuse counts whose records cannot possibly fit in the remaining
+        // bytes before allocating, so a corrupt count cannot request an
+        // enormous (aborting) allocation.
+        let remaining = bytes.len() - cur.position() as usize;
+        if u64::from(node_count as u32) * NODE_RECORD_SIZE > remaining as u64 {
+            return Err(RouterError::CorruptOtg(
+                "node count exceeds the bytes available".into(),
+            ));
+        }
         let mut nodes = Vec::with_capacity(node_count);
         for i in 0..node_count {
             let id = read_u32(&mut cur)?;
@@ -495,6 +513,14 @@ impl TrailGraph {
             });
         }
         let edge_count = read_u32(&mut cur)? as usize;
+        // An edge record is 24 bytes (u32 from, u32 to, 3 x f32, u8 surface,
+        // u8 sac_scale, 2 padding). Same pre-allocation check as for nodes.
+        let remaining = bytes.len() - cur.position() as usize;
+        if u64::from(edge_count as u32) * EDGE_RECORD_SIZE > remaining as u64 {
+            return Err(RouterError::CorruptOtg(
+                "edge count exceeds the bytes available".into(),
+            ));
+        }
         let mut edges = Vec::with_capacity(edge_count);
         for _ in 0..edge_count {
             let from = read_u32(&mut cur)?;
@@ -552,6 +578,11 @@ pub const OTG_MAGIC: &[u8; 4] = b"OTG1";
 /// Current `.otg` format version.
 pub const OTG_VERSION: u32 = 1;
 
+/// Size of one node record in the `.otg` binary layout.
+const NODE_RECORD_SIZE: u64 = 24;
+/// Size of one edge record in the `.otg` binary layout.
+const EDGE_RECORD_SIZE: u64 = 24;
+
 /// A coordinate snapped onto the trail graph.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SnappedPoint {
@@ -566,6 +597,13 @@ pub struct SnappedPoint {
 }
 
 /// A computed route over the trail graph.
+///
+/// Elevation accounting: per-leg and total gain/loss are `NaN` when they are
+/// **unknown** — that is, when the node elevations along a leg are missing
+/// (`ele_m = NaN`, as in Phase 1 `.otg` files that have not had a DEM fused
+/// in) and the traversed edge declares no gain/loss of its own. `NaN` is used
+/// rather than `0.0` so a genuinely unknown total is never confused with a
+/// verified-flat route; the value passes through flat FFI structs unchanged.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SnappedRoute {
     pub from: SnappedPoint,
@@ -577,13 +615,17 @@ pub struct SnappedRoute {
     /// Per-leg distance in meters; entry `i` covers
     /// `nodes[i] -> nodes[i + 1]`, so this has `nodes.len() - 1` entries.
     pub leg_distance_m: Vec<f64>,
-    /// Per-leg uphill gain in meters (parallel to [`SnappedRoute::leg_distance_m`]).
+    /// Per-leg uphill gain in meters (parallel to
+    /// [`SnappedRoute::leg_distance_m`]). `NaN` when unknown.
     pub leg_gain_m: Vec<f64>,
-    /// Per-leg downhill loss in meters (parallel to [`SnappedRoute::leg_distance_m`]).
+    /// Per-leg downhill loss in meters (parallel to
+    /// [`SnappedRoute::leg_distance_m`]). `NaN` when unknown.
     pub leg_loss_m: Vec<f64>,
     /// Total route length in meters (haversine over consecutive nodes).
     pub distance_m: f64,
+    /// Total uphill gain in meters; `NaN` when any leg's gain is unknown.
     pub gain_m: f64,
+    /// Total downhill loss in meters; `NaN` when any leg's loss is unknown.
     pub loss_m: f64,
     pub profile: RoutingProfile,
 }
@@ -648,19 +690,26 @@ impl PointDistance for SnapNode {
 /// (contraction hierarchies).
 ///
 /// Contraction hierarchies are prepared lazily per [`RoutingProfile`] the
-/// first time a route is computed with that profile, then cached. The cache is
-/// interior-mutable so [`TrailRouter`] can be implemented on `&self`.
+/// first time a route is computed with that profile, then cached. The cache
+/// is a mutex-guarded map so [`TrailRouter`] can be implemented on `&self`;
+/// routing runs against the *borrowed* prepared graph, never a clone.
 pub struct FastPathsRouter {
     graph: TrailGraph,
     rtree: RTree<SnapNode>,
-    /// Maps (from, to) and (to, from) to the edge index, for gain/loss lookup.
-    edge_lookup: HashMap<(u32, u32), usize>,
+    /// Maps each ordered node pair `(from, to)` to the indices of every
+    /// graph edge that can be traversed `from -> to`: edges stored
+    /// `from -> to` (forward) and edges stored `to -> from` (reverse). Used
+    /// for gain/loss lookup along routed legs; see [`SnappedRoute`].
+    edge_lookup: HashMap<(u32, u32), Vec<usize>>,
     /// Connected-component label per node index (see
     /// [`TrailGraph::component_labels`]).
     component_of: Vec<u32>,
     /// Label of the largest connected component.
     main_component: u32,
-    prepared: RefCell<HashMap<RoutingProfile, FastGraph>>,
+    /// Contraction hierarchies, prepared lazily per [`RoutingProfile`] and
+    /// cached. Routing runs against the *borrowed* prepared graph inside
+    /// this mutex — no clone per call.
+    prepared: Mutex<HashMap<RoutingProfile, FastGraph>>,
 }
 
 impl FastPathsRouter {
@@ -673,10 +722,15 @@ impl FastPathsRouter {
     /// snapping can avoid tiny disconnected trail fragments; see
     /// [`FastPathsRouter::snap_point`].
     pub fn new(graph: TrailGraph) -> FastPathsRouter {
-        let mut edge_lookup = HashMap::with_capacity(graph.edges().len() * 2);
+        let mut edge_lookup: HashMap<(u32, u32), Vec<usize>> =
+            HashMap::with_capacity(graph.edges().len() * 2);
         for (i, e) in graph.edges().iter().enumerate() {
-            edge_lookup.insert((e.from, e.to), i);
-            edge_lookup.insert((e.to, e.from), i);
+            // Both traversal directions of every edge are candidates for the
+            // ordered pair, so parallel edges stay distinguishable and the
+            // gain/loss lookup can pick the edge the hierarchy actually
+            // routes over.
+            edge_lookup.entry((e.from, e.to)).or_default().push(i);
+            edge_lookup.entry((e.to, e.from)).or_default().push(i);
         }
         let rtree = RTree::bulk_load(
             graph
@@ -704,7 +758,7 @@ impl FastPathsRouter {
             graph,
             rtree,
             edge_lookup,
-            prepared: RefCell::new(HashMap::new()),
+            prepared: Mutex::new(HashMap::new()),
         }
     }
 
@@ -745,13 +799,60 @@ impl FastPathsRouter {
         fast_paths::prepare(&input)
     }
 
-    /// Prepared (and cached) contraction hierarchy for `profile`.
-    fn hierarchy_for(&self, profile: RoutingProfile) -> FastGraph {
-        let mut cache = self.prepared.borrow_mut();
-        cache
+    /// Runs `f` against the prepared (and cached) contraction hierarchy for
+    /// `profile`, without cloning the graph.
+    ///
+    /// The hierarchy is prepared on first use for the profile; preparation
+    /// can take seconds on large graphs, so callers that must not block a
+    /// shared lock (for example the FFI resource registry) acquire the
+    /// resource handle first and release the registry before calling here.
+    fn with_hierarchy<R>(&self, profile: RoutingProfile, f: impl FnOnce(&FastGraph) -> R) -> R {
+        let mut cache = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
+        let hierarchy = cache
             .entry(profile)
-            .or_insert_with(|| self.prepare_fast_graph(profile))
-            .clone()
+            .or_insert_with(|| self.prepare_fast_graph(profile));
+        f(hierarchy)
+    }
+
+    /// Declared gain/loss (in the traversal direction `a -> b`) of the graph
+    /// edge the prepared hierarchy routes over between `a` and `b`, or
+    /// `None` when the used edge declares no elevation change (its gain and
+    /// loss are both zero, which is what Phase 1 `.otg` files carry when no
+    /// DEM has been fused).
+    ///
+    /// `prepare_fast_graph` deduplicates parallel edges to one input edge per
+    /// ordered pair, keeping the smallest [`profile_edge_weight`]; the same
+    /// selection (first edge with the strictly smallest weight, in graph
+    /// order) is repeated here so gain/loss come from the edge actually used.
+    /// Traversing an edge against its stored direction swaps gain and loss.
+    fn edge_gain_loss(&self, a: u32, b: u32, profile: RoutingProfile) -> Option<(f64, f64)> {
+        let candidates = self.edge_lookup.get(&(a, b))?;
+        let mut best: Option<(u32, usize)> = None;
+        for &idx in candidates {
+            let weight = profile_edge_weight(profile, &self.graph.edges()[idx]);
+            if best.is_none_or(|(best_weight, _)| weight < best_weight) {
+                best = Some((weight, idx));
+            }
+        }
+        let (_, idx) = best?;
+        let edge = &self.graph.edges()[idx];
+        let (gain, loss) = (
+            f64::from(edge.gain_m.max(0.0)),
+            f64::from(edge.loss_m.max(0.0)),
+        );
+        if gain == 0.0 && loss == 0.0 {
+            // The used edge declares no elevation change; with node
+            // elevations unknown too, the leg's elevation change is unknown
+            // rather than a verified flat 0/0.
+            return None;
+        }
+        if edge.from == a {
+            Some((gain, loss))
+        } else {
+            // The edge is stored `b -> a`; traversing it in reverse swaps
+            // uphill and downhill.
+            Some((loss, gain))
+        }
     }
 }
 
@@ -773,55 +874,7 @@ fn profile_edge_weight(profile: RoutingProfile, edge: &TrailEdge) -> u32 {
 
 impl TrailRouter for FastPathsRouter {
     fn snap_point(&self, coord: Coord, max_distance_m: f64) -> Result<SnappedPoint, RouterError> {
-        if !coord.is_valid() {
-            return Err(RouterError::SnapFailed {
-                lat: coord.lat,
-                lon: coord.lon,
-                max_distance_m,
-            });
-        }
-        // Walk candidates from nearest to farthest. The nearest candidate can
-        // sit on a tiny disconnected trail fragment (seen in the Washington DC
-        // OSM extract: "no connected route" after snapping to an orphaned
-        // trail stub), so prefer the first candidate that belongs to the
-        // largest connected component of the graph. Candidates beyond
-        // `max_distance_m` are skipped; iteration order is distance-ascending,
-        // so the scan can stop at the first out-of-range candidate.
-        let mut fallback: Option<&SnapNode> = None;
-        for candidate in self.rtree.nearest_neighbor_iter([coord.lon, coord.lat]) {
-            let distance = candidate.coord.distance_m(coord);
-            if distance > max_distance_m {
-                break;
-            }
-            if fallback.is_none() {
-                fallback = Some(candidate);
-            }
-            if self.component_of[candidate.index as usize] == self.main_component {
-                return Ok(SnappedPoint {
-                    node: candidate.index,
-                    coord: candidate.coord,
-                    original: coord,
-                    distance_m: distance,
-                });
-            }
-        }
-        // No main-component node in range: fall back to the nearest in-range
-        // candidate regardless of component. Regional graphs may legitimately
-        // contain more than one disconnected trail network, and local
-        // (endpoint-to-endpoint) snapping still works there.
-        match fallback {
-            Some(candidate) => Ok(SnappedPoint {
-                node: candidate.index,
-                coord: candidate.coord,
-                original: coord,
-                distance_m: candidate.coord.distance_m(coord),
-            }),
-            None => Err(RouterError::SnapFailed {
-                lat: coord.lat,
-                lon: coord.lon,
-                max_distance_m,
-            }),
-        }
+        self.snap_point_with(coord, max_distance_m, SnapMode::PreferMainComponent)
     }
 
     fn route_between(
@@ -830,9 +883,63 @@ impl TrailRouter for FastPathsRouter {
         to: Coord,
         profile: RoutingProfile,
     ) -> Result<SnappedRoute, RouterError> {
-        let start = self.snap_point(from, Self::ROUTE_SNAP_MAX_M)?;
-        let end = self.snap_point(to, Self::ROUTE_SNAP_MAX_M)?;
+        // First attempt: snap both endpoints to their genuinely nearest
+        // nodes and route between them. This serves users standing on a
+        // smaller (but still connected) trail network, which the
+        // main-component preference below would steal from them.
+        if let (Ok(start), Ok(end)) = (
+            self.snap_point_with(from, Self::ROUTE_SNAP_MAX_M, SnapMode::Nearest),
+            self.snap_point_with(to, Self::ROUTE_SNAP_MAX_M, SnapMode::Nearest),
+        ) {
+            match self.build_route(start, end, profile) {
+                Ok(route) => return Ok(route),
+                // The nearest-node endpoints are not connected (or one is an
+                // orphaned fragment): retry with the main-component
+                // preference so a tap near a tiny isolated fragment still
+                // finds the connected network within range.
+                Err(RouterError::NoRoute { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
 
+        // Second attempt: prefer the largest connected component, falling
+        // back to the nearest in-range candidate when no main-component node
+        // is within range (regional graphs may contain more than one
+        // disconnected network, and local endpoint-to-endpoint snapping
+        // still works there).
+        let start =
+            self.snap_point_with(from, Self::ROUTE_SNAP_MAX_M, SnapMode::PreferMainComponent)?;
+        let end =
+            self.snap_point_with(to, Self::ROUTE_SNAP_MAX_M, SnapMode::PreferMainComponent)?;
+        self.build_route(start, end, profile)
+    }
+
+    fn bounds(&self) -> BoundingBox {
+        self.graph.bbox
+    }
+}
+
+/// Snapping preference for [`FastPathsRouter::snap_point_with`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SnapMode {
+    /// Snap to the nearest node in range, regardless of connectivity.
+    Nearest,
+    /// Snap to the nearest node of the largest connected component in range;
+    /// fall back to the nearest node of any component when none qualifies.
+    PreferMainComponent,
+}
+
+/// Approximate meters per degree of latitude (mean WGS84 meridian degree).
+const M_PER_DEG_LAT: f64 = 111_320.0;
+
+impl FastPathsRouter {
+    /// Builds and routes over the path between two already-snapped endpoints.
+    fn build_route(
+        &self,
+        start: SnappedPoint,
+        end: SnappedPoint,
+        profile: RoutingProfile,
+    ) -> Result<SnappedRoute, RouterError> {
         if start.node == end.node {
             return Ok(SnappedRoute {
                 from: start,
@@ -849,71 +956,46 @@ impl TrailRouter for FastPathsRouter {
             });
         }
 
-        let hierarchy = self.hierarchy_for(profile);
-        let path = fast_paths::calc_path(&hierarchy, start.node as usize, end.node as usize)
+        // The path is computed against the borrowed prepared graph; nothing
+        // is cloned per call (preparation itself happens once per profile).
+        let path_nodes: Vec<u32> = self
+            .with_hierarchy(profile, |hierarchy| {
+                fast_paths::calc_path(hierarchy, start.node as usize, end.node as usize).map(
+                    |path| {
+                        path.get_nodes()
+                            .iter()
+                            .map(|&n| u32::try_from(n).unwrap_or(u32::MAX))
+                            .collect()
+                    },
+                )
+            })
             .ok_or(RouterError::NoRoute {
                 from: start.node,
                 to: end.node,
             })?;
-
-        let path_nodes: Vec<u32> = path
-            .get_nodes()
-            .iter()
-            .map(|&n| u32::try_from(n).unwrap_or(u32::MAX))
-            .collect();
         let nodes = self.graph.nodes();
         let mut coords: Vec<Coord> = Vec::with_capacity(path_nodes.len());
         let mut leg_distance_m: Vec<f64> = Vec::with_capacity(path_nodes.len().saturating_sub(1));
         let mut leg_gain_m: Vec<f64> = leg_distance_m.clone();
         let mut leg_loss_m: Vec<f64> = leg_distance_m.clone();
         let mut distance = 0.0;
-        let mut gain = 0.0;
-        let mut loss = 0.0;
-        let mut prev_ele = f64::from(nodes[path_nodes[0] as usize].ele_m);
-        let elevations_known = prev_ele.is_finite();
         for (i, &idx) in path_nodes.iter().enumerate() {
             let coord = nodes[idx as usize].coord();
             if i > 0 {
                 let leg = coords[i - 1].distance_m(coord);
                 distance += leg;
                 leg_distance_m.push(leg);
-                let ele = f64::from(nodes[idx as usize].ele_m);
-                let (leg_gain, leg_loss) = if elevations_known && ele.is_finite() {
-                    let delta = ele - prev_ele;
-                    if delta >= 0.0 {
-                        (delta, 0.0)
-                    } else {
-                        (0.0, -delta)
-                    }
-                } else {
-                    (0.0, 0.0)
-                };
-                gain += leg_gain;
-                loss += leg_loss;
+                let (leg_gain, leg_loss) =
+                    elevation_change_for_leg(self, path_nodes[i - 1], idx, profile);
                 leg_gain_m.push(leg_gain);
                 leg_loss_m.push(leg_loss);
-                prev_ele = ele;
             }
             coords.push(coord);
         }
-        // Prefer edge-declared gain/loss when node elevations are unknown.
-        if !elevations_known {
-            gain = 0.0;
-            loss = 0.0;
-            for (i, pair) in path_nodes.windows(2).enumerate() {
-                let (leg_gain, leg_loss) = match self.edge_lookup.get(&(pair[0], pair[1])) {
-                    Some(&ei) => {
-                        let e = self.graph.edges()[ei];
-                        (f64::from(e.gain_m.max(0.0)), f64::from(e.loss_m.max(0.0)))
-                    }
-                    None => (0.0, 0.0),
-                };
-                gain += leg_gain;
-                loss += leg_loss;
-                leg_gain_m[i] = leg_gain;
-                leg_loss_m[i] = leg_loss;
-            }
-        }
+        // f64 addition propagates NaN: a single unknown leg makes the total
+        // unknown, which is the intended fail-loud behavior.
+        let gain = leg_gain_m.iter().copied().sum::<f64>();
+        let loss = leg_loss_m.iter().copied().sum::<f64>();
         Ok(SnappedRoute {
             from: start,
             to: end,
@@ -929,8 +1011,122 @@ impl TrailRouter for FastPathsRouter {
         })
     }
 
-    fn bounds(&self) -> BoundingBox {
-        self.graph.bbox
+    /// Conservative degree-space search window around `coord` that contains
+    /// every node within `max_distance_m` great-circle meters.
+    ///
+    /// Latitude degrees shrink only toward the poles, so the latitude bound
+    /// is simply `max_distance_m / M_PER_DEG_LAT`; longitude degrees shrink
+    /// by `cos(lat)`, so the bound divides by the (clamped, hence never
+    /// underestimated) cosine. Candidates in this window can still be
+    /// farther than `max_distance_m` in metric distance (the window corner),
+    /// so each candidate is re-checked in meters before acceptance; but no
+    /// in-range candidate can lie outside the window.
+    fn snap_window(coord: Coord, max_distance_m: f64) -> AABB<[f64; 2]> {
+        let dlat = max_distance_m / M_PER_DEG_LAT;
+        let cos = coord.lat.to_radians().cos().abs().max(0.01);
+        let dlon = max_distance_m / (M_PER_DEG_LAT * cos);
+        AABB::from_corners(
+            [
+                (coord.lon - dlon).max(-180.0),
+                (coord.lat - dlat).max(-90.0),
+            ],
+            [(coord.lon + dlon).min(180.0), (coord.lat + dlat).min(90.0)],
+        )
+    }
+
+    /// Snaps `coord` to the trail-graph node within `max_distance_m`,
+    /// applying `mode`.
+    ///
+    /// The search is bounded in degrees (see
+    /// [`FastPathsRouter::snap_window`]) and every candidate inside the
+    /// window is compared in metric meters — the R*-tree orders candidates
+    /// by *squared degrees*, which is not a metric ordering, so the earlier
+    /// early-exit-on-metric-distance loop was unsound at high latitudes.
+    fn snap_point_with(
+        &self,
+        coord: Coord,
+        max_distance_m: f64,
+        mode: SnapMode,
+    ) -> Result<SnappedPoint, RouterError> {
+        if !coord.is_valid() {
+            return Err(RouterError::SnapFailed {
+                lat: coord.lat,
+                lon: coord.lon,
+                max_distance_m,
+            });
+        }
+        let window = Self::snap_window(coord, max_distance_m);
+        let mut nearest: Option<SnappedPoint> = None;
+        let mut nearest_main: Option<SnappedPoint> = None;
+        for candidate in self.rtree.locate_in_envelope_intersecting(window) {
+            let distance = candidate.coord.distance_m(coord);
+            if distance > max_distance_m {
+                continue;
+            }
+            let snapped = SnappedPoint {
+                node: candidate.index,
+                coord: candidate.coord,
+                original: coord,
+                distance_m: distance,
+            };
+            if nearest
+                .as_ref()
+                .is_none_or(|best| distance < best.distance_m)
+            {
+                nearest = Some(snapped);
+            }
+            if self.component_of[candidate.index as usize] == self.main_component
+                && nearest_main
+                    .as_ref()
+                    .is_none_or(|best| distance < best.distance_m)
+            {
+                nearest_main = Some(snapped);
+            }
+        }
+        match mode {
+            SnapMode::Nearest => nearest.ok_or(RouterError::SnapFailed {
+                lat: coord.lat,
+                lon: coord.lon,
+                max_distance_m,
+            }),
+            SnapMode::PreferMainComponent => {
+                nearest_main.or(nearest).ok_or(RouterError::SnapFailed {
+                    lat: coord.lat,
+                    lon: coord.lon,
+                    max_distance_m,
+                })
+            }
+        }
+    }
+}
+
+/// Gain/loss in meters for the leg `a -> b` of a routed path.
+///
+/// Node elevations are used when both endpoints of the leg have a finite
+/// `ele_m`; otherwise the elevation-declared values of the edge the routing
+/// hierarchy used are taken (swapped when the edge is traversed against its
+/// stored direction). When neither source knows the elevation change, the
+/// leg is reported as unknown (`NaN`) instead of a fake 0/0.
+fn elevation_change_for_leg(
+    router: &FastPathsRouter,
+    a: u32,
+    b: u32,
+    profile: RoutingProfile,
+) -> (f64, f64) {
+    let nodes = router.graph.nodes();
+    let ele_a = f64::from(nodes[a as usize].ele_m);
+    let ele_b = f64::from(nodes[b as usize].ele_m);
+    if ele_a.is_finite() && ele_b.is_finite() {
+        let delta = ele_b - ele_a;
+        if delta >= 0.0 {
+            (delta, 0.0)
+        } else {
+            (0.0, -delta)
+        }
+    } else {
+        router
+            .edge_gain_loss(a, b, profile)
+            .unwrap_or((f64::NAN, f64::NAN))
     }
 }
 
@@ -1329,6 +1525,38 @@ mod tests {
     }
 
     #[test]
+    fn rejects_impossible_counts_before_allocating() {
+        // Header for one node, then edge_count = u32::MAX with no edge
+        // records: must be rejected on the remaining-bytes check instead of
+        // attempting a ~100 GB allocation.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(OTG_MAGIC);
+        bytes.extend_from_slice(&OTG_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // node_count = 1
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // node id
+        bytes.extend_from_slice(&45.0f64.to_le_bytes());
+        bytes.extend_from_slice(&0.0f64.to_le_bytes());
+        bytes.extend_from_slice(&0.0f32.to_le_bytes());
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // edge_count
+        let err = TrailGraph::deserialize_otg(&bytes).unwrap_err();
+        assert!(
+            matches!(err, RouterError::CorruptOtg(ref m) if m.contains("edge count")),
+            "got {err:?}"
+        );
+
+        // node_count = u32::MAX with no node records at all.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(OTG_MAGIC);
+        bytes.extend_from_slice(&OTG_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // node_count
+        let err = TrailGraph::deserialize_otg(&bytes).unwrap_err();
+        assert!(
+            matches!(err, RouterError::CorruptOtg(ref m) if m.contains("node count")),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
     fn same_point_route_is_trivial() {
         let router = FastPathsRouter::new(junction_graph());
         let route = router
@@ -1340,5 +1568,254 @@ mod tests {
             .expect("trivial route");
         assert_eq!(route.distance_m, 0.0);
         assert_eq!(route.nodes.len(), 1);
+    }
+
+    #[test]
+    fn reverse_traversal_swaps_declared_gain_and_loss() {
+        // Two parallel edges between the same node pair; the second is
+        // cheaper, so the hierarchy routes over it — gain/loss must come
+        // from that edge, and traversing it backwards swaps them.
+        let at = |lat: f64, lon: f64| TrailNode {
+            id: 0,
+            lat,
+            lon,
+            ele_m: f32::NAN,
+        };
+        // 1000 m apart in longitude at 60°N.
+        let nodes = vec![at(60.0, 0.0), at(60.0, 1000.0 / (111_320.0 * 0.5))];
+        let mk = |gain: f32, loss: f32| TrailEdge {
+            from: 0,
+            to: 1,
+            distance_m: 1000.0,
+            gain_m: gain,
+            loss_m: loss,
+            surface: Surface::Paved,
+            sac_scale: SacScale::T1Hiking,
+        };
+        // The last-inserted (and more expensive) edge declares 100 m of
+        // gain; the cheaper edge that is actually used declares 30 m of
+        // loss.
+        let edges = vec![mk(100.0, 0.0), mk(0.0, 30.0)];
+        let router = FastPathsRouter::new(TrailGraph::new(nodes, edges).expect("valid graph"));
+
+        let forward = router
+            .route_between(
+                Coord {
+                    lat: 60.0,
+                    lon: 0.0,
+                },
+                router_node1_coord(&router),
+                RoutingProfile::Hiking,
+            )
+            .expect("forward route");
+        assert_eq!(forward.leg_gain_m[0], 0.0, "gain from the used edge");
+        assert_eq!(forward.leg_loss_m[0], 30.0, "loss from the used edge");
+
+        let reverse = router
+            .route_between(
+                router_node1_coord(&router),
+                Coord {
+                    lat: 60.0,
+                    lon: 0.0,
+                },
+                RoutingProfile::Hiking,
+            )
+            .expect("reverse route");
+        assert_eq!(
+            reverse.leg_gain_m[0], 30.0,
+            "reverse gain is the edge's loss"
+        );
+        assert_eq!(
+            reverse.leg_loss_m[0], 0.0,
+            "reverse loss is the edge's gain"
+        );
+    }
+
+    fn router_node1_coord(router: &FastPathsRouter) -> Coord {
+        router.graph.nodes()[1].coord()
+    }
+
+    #[test]
+    fn unknown_elevation_is_nan_not_zero() {
+        // junction_graph carries ele_m = NaN and edge gain/loss of 0 —
+        // exactly a Phase 1 `.otg`. Gain/loss must come back NaN so the app
+        // can show "unknown" instead of a fake flat 0/0.
+        let router = FastPathsRouter::new(junction_graph());
+        let route = router
+            .route_between(
+                coord(-0.004, 45.0),
+                coord(0.004, 45.0),
+                RoutingProfile::Hiking,
+            )
+            .expect("route");
+        assert!(route.gain_m.is_nan(), "total gain must be unknown");
+        assert!(route.loss_m.is_nan(), "total loss must be unknown");
+        assert!(route.leg_gain_m.iter().all(|g| g.is_nan()));
+        assert!(route.leg_loss_m.iter().all(|l| l.is_nan()));
+        // Distances are still real.
+        assert!(route.distance_m > 100.0);
+    }
+
+    #[test]
+    fn known_elevation_still_reports_real_gain_and_loss() {
+        let graph = junction_graph();
+        // Give the nodes a rising elevation profile.
+        let nodes: Vec<TrailNode> = graph
+            .nodes()
+            .iter()
+            .enumerate()
+            .map(|(i, n)| TrailNode {
+                ele_m: i as f32 * 10.0,
+                ..*n
+            })
+            .collect();
+        let edges: Vec<TrailEdge> = graph.edges().to_vec();
+        let graph = TrailGraph::new(nodes, edges).expect("valid graph");
+        let router = FastPathsRouter::new(graph);
+        let route = router
+            .route_between(
+                coord(-0.004, 45.0),
+                coord(0.004, 45.0),
+                RoutingProfile::Hiking,
+            )
+            .expect("route");
+        assert!(route.gain_m.is_finite() && route.gain_m > 0.0);
+        assert!(route.loss_m.is_finite());
+    }
+
+    /// At 60°N one degree of longitude spans ~55.7 km while one degree of
+    /// latitude spans ~111.3 km, so squared-degree ordering and metric
+    /// ordering disagree: 250 m east is 0.00449° of longitude (larger in
+    /// squared degrees) while 445 m north is 0.00399° of latitude.
+    ///
+    /// Trail A:  E(0) -- E2(1)      (E is 250 m east of the query point)
+    /// Trail B:  N(2) -- N2(3)      (N is 445 m north of the query point)
+    fn high_latitude_two_trails() -> TrailGraph {
+        let at = |lat: f64, lon: f64| TrailNode {
+            id: 0,
+            lat,
+            lon,
+            ele_m: f32::NAN,
+        };
+        let lat = 60.0;
+        let east_of_query = 250.0 / (111_320.0 * 60f64.to_radians().cos());
+        let north_of_query = 445.0 / 111_320.0;
+        let nodes = vec![
+            at(lat, east_of_query),                // 0: E, 250 m east
+            at(lat, east_of_query + 0.004),        // 1: E2
+            at(lat + north_of_query, 0.0),         // 2: N, 445 m north
+            at(lat + north_of_query + 0.002, 0.0), // 3: N2
+        ];
+        let mk = |from: u32, to: u32| TrailEdge {
+            from,
+            to,
+            distance_m: 300.0,
+            gain_m: 0.0,
+            loss_m: 0.0,
+            surface: Surface::Dirt,
+            sac_scale: SacScale::T1Hiking,
+        };
+        TrailGraph::new(nodes, vec![mk(0, 1), mk(2, 3)]).expect("valid graph")
+    }
+
+    #[test]
+    fn snapping_compares_candidates_in_meters_not_squared_degrees() {
+        let router = FastPathsRouter::new(high_latitude_two_trails());
+        let query = Coord {
+            lat: 60.0,
+            lon: 0.0,
+        };
+
+        // 250 m east is in range; the 445 m north node is not. The old
+        // squared-degree-ordered loop broke on the metric distance as soon
+        // as it met the (earlier-in-degree-order) northern node and failed
+        // entirely.
+        let snapped = router.snap_point(query, 300.0).expect("snap");
+        assert_eq!(snapped.node, 0, "must snap to the 250 m east node");
+        assert!(snapped.distance_m < 260.0, "{}", snapped.distance_m);
+
+        // With a 500 m limit both are in range and the *metric* nearest
+        // (east, 250 m) must win over the squared-degree-nearest (north).
+        let snapped = router.snap_point(query, 500.0).expect("snap");
+        assert_eq!(snapped.node, 0, "metric nearest must win");
+    }
+
+    #[test]
+    fn route_between_prefers_nearest_snapping_on_a_smaller_component() {
+        // Main network (nodes 0..6, the junction graph) plus a small
+        // two-node component (7 -- 8) whose first node the user is standing
+        // on (0 m away).
+        let at = |lon: f64, lat: f64| TrailNode {
+            id: 0,
+            lat,
+            lon,
+            ele_m: f32::NAN,
+        };
+        let lat = 45.0;
+        let nodes = vec![
+            at(-0.004, lat),      // 0
+            at(-0.002, lat),      // 1
+            at(0.0, lat),         // 2 (junction)
+            at(0.002, lat),       // 3
+            at(0.004, lat),       // 4
+            at(0.0, 44.998),      // 5
+            at(0.0, 45.002),      // 6
+            at(-0.0045, 44.9995), // 7 (small component)
+            at(-0.0045, 44.9990), // 8
+        ];
+        let edges = vec![
+            edge(0, 1),
+            edge(1, 2),
+            edge(2, 3),
+            edge(3, 4),
+            edge(2, 5),
+            edge(2, 6),
+            edge(7, 8),
+        ];
+        let router = FastPathsRouter::new(TrailGraph::new(nodes, edges).expect("valid graph"));
+
+        // Both endpoints on the small component: the route exists there and
+        // must not be stolen by the larger component ("NoRoute" was the old
+        // failure).
+        let route = router
+            .route_between(
+                Coord {
+                    lat: 44.9995,
+                    lon: -0.0045,
+                },
+                Coord {
+                    lat: 44.9990,
+                    lon: -0.0045,
+                },
+                RoutingProfile::Hiking,
+            )
+            .expect("route on the small component");
+        assert!(
+            route.nodes.iter().all(|&n| n == 7 || n == 8),
+            "route stayed on the small component: {:?}",
+            route.nodes
+        );
+
+        // The original fragment problem stays fixed: a query near the small
+        // fragment with a main-component destination still routes, via the
+        // main component.
+        let route = router
+            .route_between(
+                Coord {
+                    lat: 44.9995,
+                    lon: -0.0045,
+                },
+                Coord {
+                    lat: 45.002,
+                    lon: 0.0,
+                },
+                RoutingProfile::Hiking,
+            )
+            .expect("route via main component");
+        assert!(
+            route.nodes.contains(&6),
+            "reached the main component: {:?}",
+            route.nodes
+        );
     }
 }
