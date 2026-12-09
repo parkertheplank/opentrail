@@ -69,14 +69,15 @@ File _buildCatalog({
         route.tagsJson,
         geometry,
       ]);
-      // R-tree row for this polyline's own id (one per row; a polyline
-      // crossing the antimeridian is two rows with the same osm_id).
+      // R-tree row for this polyline's own id (one per `routes` row; a
+      // polyline crossing the antimeridian gets a single row spanning the
+      // whole world, with the wrapped bounds kept in `routes`).
       insertRtree.execute([
         rowId,
         segment.minLat,
         segment.maxLat,
-        segment.minLon,
-        segment.maxLon
+        route.rtreeMinLon ?? segment.minLon,
+        route.rtreeMaxLon ?? segment.maxLon
       ]);
     }
   }
@@ -116,6 +117,8 @@ class _RouteSeed {
     required this.isLoop,
     required this.tagsJson,
     required this.segments,
+    this.rtreeMinLon,
+    this.rtreeMaxLon,
   });
 
   final int id;
@@ -125,6 +128,12 @@ class _RouteSeed {
   final bool isLoop;
   final String tagsJson;
   final List<_SegmentSeed> segments;
+
+  /// Override for the R-tree longitude range (used by the antimeridian
+  /// fixture, whose single R-tree row spans the whole world). When null
+  /// each segment uses its own `[minLon, maxLon]`.
+  final double? rtreeMinLon;
+  final double? rtreeMaxLon;
 }
 
 _RouteSeed _coloradoTrail() {
@@ -214,11 +223,13 @@ _RouteSeed _splitTrail() {
   );
 }
 
-/// A polyline crossing the antimeridian. SQLite's R-tree requires unique
-/// ids (verified: inserting the same id twice fails with a UNIQUE
-/// constraint), so the pipeline stores the two halves as two `routes` rows
-/// with the same `osm_id` and consecutive `segment_no` values, each with
-/// its own R-tree row on its side of the date line.
+/// A polyline crossing the antimeridian, in the pipeline's actual
+/// representation (verified against `pipeline/cli/tests/integration.rs::`
+/// `build_catalog_antimeridian_two_rtree_rows`): SQLite's R-tree requires
+/// unique ids, so there is **one** `routes` row whose wrapped bounds have
+/// `min_lon > max_lon`, and **one** R-tree row spanning the full longitude
+/// range (-180, 180) so a bbox query on either side of the date line finds
+/// it. Longitudes in `geometry` stay wrapped to [-180, 180].
 _RouteSeed _antimeridianTrail() {
   return _RouteSeed(
     id: 4,
@@ -230,23 +241,22 @@ _RouteSeed _antimeridianTrail() {
     segments: [
       _SegmentSeed(
         segmentNo: 0,
-        points: [40.5, 179.5, 40.505, 179.9],
-        distanceM: 2000,
-        minLat: 40.5,
-        maxLat: 40.51,
-        minLon: 179.5,
-        maxLon: 180.0,
-      ),
-      _SegmentSeed(
-        segmentNo: 1,
-        points: [40.505, -179.9, 40.51, -179.5],
-        distanceM: 2000,
-        minLat: 40.5,
-        maxLat: 40.51,
-        minLon: -180.0,
-        maxLon: -179.5,
+        points: [
+          45.000, 179.999, //
+          45.000, 180.000, //
+          45.001, -179.999, //
+          45.002, -179.998,
+        ],
+        distanceM: 4000,
+        minLat: 45.0,
+        maxLat: 45.002,
+        // Wrapped bounds: min_lon > max_lon signals the crossing.
+        minLon: 179.999,
+        maxLon: -179.998,
       ),
     ],
+    rtreeMinLon: -180.0,
+    rtreeMaxLon: 180.0,
   );
 }
 
@@ -404,23 +414,94 @@ void main() {
     );
   });
 
-  test('a viewport crossing the antimeridian finds the split route', () {
+  test('a viewport crossing the antimeridian finds the wrapped route', () {
     final catalogFile = _buildCatalog(routes: [_antimeridianTrail()]);
     final repo = TrailCatalogRepository.open(catalogFile);
     addTearDown(repo.close);
 
-    // minLon > maxLon: the viewport spans the antimeridian. Before the fix
-    // this returned no routes at all; now the two halves are queried and
-    // merged by id, so the route appears exactly once.
+    // minLon > maxLon: the viewport spans the antimeridian. The pipeline's
+    // single full-span R-tree row matches both halves; the ids are unioned
+    // and grouped by osm_id, so the route appears exactly once with all of
+    // its polylines.
     final routes = repo.routesInBoundingBox(const CatalogBoundingBox(
-      minLat: 40.0,
-      maxLat: 41.0,
+      minLat: 44.0,
+      maxLat: 46.0,
       minLon: 179.0,
       maxLon: -179.0,
     ));
     expect(routes, hasLength(1));
     expect(routes.single.osmId, 100200303);
     expect(routes.single.name, 'Date Line Trail');
+    // The wrapped bounds survive into the model (min_lon > max_lon).
+    expect(routes.single.minLon, 179.999);
+    expect(routes.single.maxLon, -179.998);
+    // The polylines are the stored, wrapped coordinates.
+    expect(routes.single.polylines, [
+      [
+        45.000, 179.999, //
+        45.000, 180.000, //
+        45.001, -179.999, //
+        45.002, -179.998,
+      ],
+    ]);
+  });
+
+  test('a viewport on either side of the antimeridian finds the route once',
+      () {
+    final catalogFile = _buildCatalog(routes: [_antimeridianTrail()]);
+    final repo = TrailCatalogRepository.open(catalogFile);
+    addTearDown(repo.close);
+
+    // Ordinary (minLon <= maxLon) viewport on the eastern side.
+    final east = repo.routesInBoundingBox(const CatalogBoundingBox(
+      minLat: 44.0,
+      maxLat: 46.0,
+      minLon: 179.5,
+      maxLon: 180.0,
+    ));
+    expect(east, hasLength(1), reason: 'eastern viewport finds the route');
+    expect(east.single.osmId, 100200303);
+
+    // Ordinary viewport on the western side of the date line.
+    final west = repo.routesInBoundingBox(const CatalogBoundingBox(
+      minLat: 44.0,
+      maxLat: 46.0,
+      minLon: -180.0,
+      maxLon: -179.5,
+    ));
+    expect(west, hasLength(1), reason: 'western viewport finds the route');
+    expect(west.single.osmId, 100200303);
+
+    // The two halves are the same single stored row: same polylines.
+    expect(west.single.polylines, east.single.polylines);
+
+    // The single R-tree row spans the whole world in longitude, so a
+    // viewport far from the date line matches on longitude too — the
+    // latitude filter decides. At the route's latitude it is still found
+    // (the known overreturn of the one-row representation; the wrapped
+    // bounds in `routes` carry the exact extent), and away from its
+    // latitude it is not.
+    expect(
+      repo
+          .routesInBoundingBox(const CatalogBoundingBox(
+            minLat: 44.0,
+            maxLat: 46.0,
+            minLon: -100.0,
+            maxLon: -99.0,
+          ))
+          .single
+          .osmId,
+      100200303,
+    );
+    expect(
+      repo.routesInBoundingBox(const CatalogBoundingBox(
+        minLat: 0.0,
+        maxLat: 1.0,
+        minLon: -100.0,
+        maxLon: -99.0,
+      )),
+      isEmpty,
+    );
   });
 
   test('routeByOsmId looks up by the stable osm id across segments', () {

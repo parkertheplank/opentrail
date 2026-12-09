@@ -155,18 +155,31 @@ class PackManifest {
 class SignedPackManifest {
   const SignedPackManifest({
     required this.manifest,
+    required this.manifestJson,
     required this.signature,
   });
 
   final PackManifest manifest;
 
-  /// Ed25519 signature over the canonical manifest payload, 64 bytes hex.
+  /// The manifest payload text the Rust core verifies the signature over.
+  ///
+  /// The Ed25519 signature covers the exact JSON bytes the pipeline's Rust
+  /// `sign-manifest` command serialized, so the FFI verifier must be called
+  /// with precisely this text — not with a re-serialization of the parsed
+  /// [manifest] model. [fromJson] therefore re-encodes the `manifest`
+  /// member compactly and in document order, which reproduces the
+  /// canonical serde serialization byte for byte (no whitespace, struct
+  /// field order, integers without decimal points).
+  final String manifestJson;
+
+  /// Ed25519 signature over [manifestJson], 64 bytes hex.
   final String signature;
 
   factory SignedPackManifest.fromJson(Map<String, Object?> json) {
     return SignedPackManifest(
       manifest:
           PackManifest.fromJson(json['manifest']! as Map<String, Object?>),
+      manifestJson: jsonEncode(json['manifest']),
       signature: json['signature'] as String,
     );
   }

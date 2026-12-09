@@ -48,8 +48,10 @@ class ManifestSignatureException implements Exception {
 ///
 /// Exactly one production implementation is planned: the FFI-backed
 /// `RustManifestSignatureVerifier`, which calls
-/// `opentrail_core::manifest::verify_manifest` with the embedded release
-/// verifying key. It is not implementable in Dart and must not be faked.
+/// `ffi_api::verify_signed_manifest(signed.manifestJson, signed.signature)`
+/// — exactly the two values [SignedPackManifest] carries, no key — against
+/// the release verifying key compiled into `opentrail-core`. It is not
+/// implementable in Dart and must not be faked.
 abstract interface class ManifestSignatureVerifier {
   /// Verifies the manifest signature.
   ///

@@ -29,6 +29,15 @@
 #   agency id:  `agency`, `agency_id`, `type`, `mgrs_type`, `own_type`
 #   unit name:  `unit_name`, `unit`, `name`, `park_name`, `forest_name`
 #
+# **What the app consumes:** `unit_name` (the unit's display name) and
+# `agency` — whose values must be the agency ids from
+# `pipeline/rules/us-public-lands-v1.json` (`blm`, `usfs`, `usfs-wilderness`,
+# `nps`, `state-parks`, `city-county-open-space`), because the tap lookup
+# reads `agency` first and joins it against that ruleset. The other keys in
+# the two lookup chains above are only fallbacks; PAD-US source columns
+# never contain ruleset ids, so `agency` must be *normalized* (not just
+# renamed) before the file reaches this script.
+#
 # Tippecanoe can only *include* properties, not rename them, so raw PAD-US
 # GeoJSON must be renamed to the app's property names first. PAD-US column
 # mapping:
@@ -44,17 +53,38 @@
 #   Own_Nm          ->  (drop)        not read by the app
 #   GAP_Sts         ->  gap_status    kept for future use
 #
-# Example rename with jq before feeding the script:
+# Example rename with jq before feeding the script. `agency` starts as
+# PAD-US's full manager names ("U.S. Forest Service", ...) and the value
+# mapping below normalizes them to the ruleset agency ids; anything the
+# mapping does not recognize falls through unchanged, which the app's tap
+# lookup will then not match — check the output for unmapped values:
 #
-#   jq -c 'map(.properties |= with_entries(
-#         .key |= ({
-#           "Unit_Nm": "unit_name",
-#           "P_ID":    "unit_id",
-#           "Mang_Typ": "mgrs_type",
-#           "Mang_Nm": "agency",
-#           "Own_Typ": "own_type",
-#           "GAP_Sts": "gap_status"
-#         }[.key] // .key)))' pad-us.geojson > pad-us-normalized.geojson
+#   jq -c '.features |= map(.properties |= (
+#         with_entries(
+#           .key |= ({
+#             "Unit_Nm": "unit_name",
+#             "P_ID":    "unit_id",
+#             "Mang_Typ": "mgrs_type",
+#             "Mang_Nm": "agency",
+#             "Own_Typ": "own_type",
+#             "GAP_Sts": "gap_status"
+#           }[.] // .))
+#         | .agency |= (
+#             if   (. | ascii_downcase) | test("blm|bureau of land") then "blm"
+#             elif (. | ascii_downcase) | test("forest service|usfs") then "usfs"
+#             elif (. | ascii_downcase) | test("wilderness") then "usfs-wilderness"
+#             elif (. | ascii_downcase) | test("national park") then "nps"
+#             elif (. | ascii_downcase)
+#                  | test("state park|parks and wildlife|natural resources")
+#             then "state-parks"
+#             elif (. | ascii_downcase) | test("county|city|town|regional|open space")
+#             then "city-county-open-space"
+#             else . end)))' pad-us.geojson > pad-us-normalized.geojson
+#   ./pipeline/scripts/build_lands.sh --input pad-us-normalized.geojson \
+#       --output out/lands.pmtiles
+#
+# (Inside a jq update `.key |= f`, `f`'s input is the old key string, so
+# the rename table is indexed with `.` itself — `table[.] // .`.)
 #   ./pipeline/scripts/build_lands.sh --input pad-us-normalized.geojson \
 #       --output out/lands.pmtiles
 #

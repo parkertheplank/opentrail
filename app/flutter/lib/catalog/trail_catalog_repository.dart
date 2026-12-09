@@ -4,8 +4,11 @@
 /// schema version 2): a `routes` table with one row per polyline (a route
 /// with several separate parts has several rows sharing one `osm_id`,
 /// `segment_no` 0 being the longest), bounding boxes and binary geometry,
-/// plus an `route_rtree` R-tree for bounding-box lookups. It is opened
-/// strictly read-only — the app never writes to a pack file.
+/// plus an `route_rtree` R-tree for bounding-box lookups. A polyline
+/// crossing the antimeridian is a single `routes` row whose wrapped bounds
+/// have `min_lon > max_lon`, and one R-tree row spanning the full
+/// longitude range (-180, 180) so any viewport finds it. The catalog is
+/// opened strictly read-only — the app never writes to a pack file.
 library;
 
 import 'dart:io';
@@ -107,6 +110,11 @@ class TrailCatalogRepository {
   /// is split into its west and east halves; the matching ids are unioned
   /// and the rows are grouped once, so a route found on both sides appears
   /// exactly once with all of its polylines.
+  ///
+  /// Note: the pipeline stores an antimeridian-crossing polyline as one
+  /// R-tree row spanning the full longitude range, so such a route matches
+  /// every viewport at its latitude; the exact extent is in the route's
+  /// wrapped bounds (`min_lon > max_lon`) for callers that need to filter.
   List<CatalogRoute> routesInBoundingBox(CatalogBoundingBox box) {
     List<int> ids;
     if (box.minLon > box.maxLon) {
@@ -133,8 +141,8 @@ class TrailCatalogRepository {
   }
 
   /// Route ids whose R-tree rectangles intersect [box]. DISTINCT because a
-  /// route id may legitimately appear on several R-tree rows depending on
-  /// how the pipeline splits a route at the antimeridian.
+  /// route may consist of several polylines and hence several `routes`
+  /// rows, each with its own R-tree entry under its own id.
   List<int> _rtreeIds(CatalogBoundingBox box) {
     final idRows = _db.select('''
       SELECT DISTINCT route_rtree.id

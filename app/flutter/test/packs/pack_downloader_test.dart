@@ -722,6 +722,17 @@ void main() {
     // verifier can ever receive are the manifest and the signature, so the
     // document's `public_key` cannot reach it (the verifying key is pinned
     // in the Rust core).
+
+    // The payload text a Rust-backed verifier would pass to
+    // `ffi_api::verify_signed_manifest(manifest_json, signature_hex)` is
+    // the manifest exactly as signed — compact JSON in document order, not
+    // a re-serialization of the parsed model. jsonEncode/Decode round trip
+    // preserves key order and integer formatting, matching serde's
+    // canonical serialization on the Rust side.
+    expect(signed.manifestJson, jsonEncode(jsonDecode(json)));
+    expect(signed.manifestJson.contains(' '), isFalse,
+        reason: 'the pipeline signs compact JSON; the payload text must '
+            'match it byte for byte');
   });
 
   test('fake signature verifier accepts and rejects', () async {
