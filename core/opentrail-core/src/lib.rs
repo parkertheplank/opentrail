@@ -17,10 +17,12 @@
 //! - [`geo_io`]: strict GPX parsing/sanitization, the mandatory Privacy Trim
 //!   Gate, and Douglas-Peucker track simplification.
 //! - [`manifest`]: signed pack manifests (Ed25519) with SHA-256 integrity.
+//! - [`ffi_api`]: flat, binding-friendly facade for flutter_rust_bridge.
 
 #![forbid(unsafe_code)]
 
 pub mod dem;
+pub mod ffi_api;
 pub mod geo_io;
 pub mod manifest;
 pub mod router;
