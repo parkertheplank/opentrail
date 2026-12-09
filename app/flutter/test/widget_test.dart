@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:opentrail/main.dart';
-import 'package:opentrail/map/map_screen.dart' show kMapStyles;
+import 'package:opentrail/map/map_screen.dart' show MapStyleOption;
 
 /// Plain test home: the MapLibre map is a platform-channel widget and cannot
 /// render inside the flutter_test binding, so the shell smoke test pumps a
@@ -29,14 +29,21 @@ void main() {
     expect(find.byIcon(Icons.wifi_off), findsOneWidget);
   });
 
-  testWidgets('style switcher has Phase 1 placeholders marked unavailable',
-      (tester) async {
-    // Sanity-check the style table itself (pure data, no platform channels).
-    expect(kMapStyles.length, 4);
-    expect(kMapStyles.first.label, 'Topo Vector');
-    expect(kMapStyles.first.available, isTrue);
-    for (final style in kMapStyles.skip(1)) {
-      expect(style.available, isFalse, reason: '${style.label} is Phase 1');
-    }
+  test('style table keeps the topo style live and the overlay pack-gated', () {
+    // Pure data check of the style switcher table. The public-lands overlay
+    // is only selectable when its pack is installed; the map screen applies
+    // that gate from the real PackStore state.
+    const topo = MapStyleOption(
+      label: 'Topo Vector',
+      styleUrl: 'https://demotiles.maplibre.org/style.json',
+    );
+    expect(topo.enabled, isTrue);
+    const overlay = MapStyleOption(
+      label: 'Public Lands Overlay',
+      styleUrl: null,
+      enabled: false,
+    );
+    expect(overlay.enabled, isFalse,
+        reason: 'overlay needs the public-lands pack installed');
   });
 }

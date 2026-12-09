@@ -17,7 +17,10 @@ dependencies:
   maplibre_gl: ^0.22.0
   path_provider: ^2.1.5
   http: ^1.2.2
-
+  sqlite3: ^3.9.3
+  url_launcher: ^6.3.3
+  crypto: ^3.0.8
+  path: ^1.9.1
 dev_dependencies:
   flutter_test:
     sdk: flutter
@@ -25,6 +28,9 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    # Bundled public-land regulations ruleset (pipeline/rules/us-public-lands-v1.json).
+    - assets/us-public-lands-v1.json
 
 # Phase 1: flutter_rust_bridge wiring to `opentrail-core` (routing, elevation
 # fusion, solar, manifest verification). The bridge codegen is added when the

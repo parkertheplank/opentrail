@@ -77,5 +77,7 @@ class ExternalDonationSupportProvider implements SupportProvider {
 
 /// Selects the provider for the current build flavor.
 SupportProvider supportProviderForBuildFlavor({required bool fromStore}) {
-  return fromStore ? StoreIapSupportProvider() : const ExternalDonationSupportProvider();
+  return fromStore
+      ? StoreIapSupportProvider()
+      : const ExternalDonationSupportProvider();
 }

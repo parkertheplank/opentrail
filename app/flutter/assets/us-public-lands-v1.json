@@ -1,0 +1,95 @@
+{
+  "$schema": "./ruleset-schema-v1.json",
+  "ruleset_id": "us-public-lands",
+  "version": 1,
+  "snapshot_date": "2026-12-08",
+  "region": "us",
+  "disclaimer": "OpenTrail is an aid, not an authority. These rules are a static snapshot and may be outdated exactly when it matters. Verify closures, fire restrictions, and permit requirements with the land agency before you go. Check the official live alert links below.",
+  "agencies": [
+    {
+      "id": "blm",
+      "name": "Bureau of Land Management",
+      "data_source": "BLM Surface Management Agency (SMA) polygons",
+      "data_url": "https://www.blm.gov/services/gis",
+      "live_alerts_url": "https://www.blm.gov/programs/fire-and-aviation/regulations",
+      "notes": "Dispersed camping generally allowed on BLM land for up to 14 days within a 28-day period unless posted otherwise; stay on designated routes.",
+      "typical_rules": {
+        "dispersed_camping_days": 14,
+        "campfire_note": "Fire rules vary by district and season; check local fire restrictions.",
+        "dogs": "Usually allowed; leash required in developed sites and where posted.",
+        "permits": "Generally none for dispersed camping; some areas require special recreation permits."
+      }
+    },
+    {
+      "id": "usfs",
+      "name": "U.S. Forest Service",
+      "data_source": "USFS Forest Service Administrative Boundaries / grazing & ownership layers",
+      "data_url": "https://data.fs.usda.gov/geodata/",
+      "live_alerts_url": "https://www.fs.usda.gov/alerts",
+      "fire_restrictions_url": "https://www.fs.usda.gov/managing-land/fire/restrictions",
+      "notes": "Rules differ per national forest. Wilderness areas have stricter rules: no motorized/mechanical equipment, group-size limits, food storage requirements in bear country.",
+      "typical_rules": {
+        "dispersed_camping_days": 14,
+        "campfire_note": "Stage I/II fire restrictions common in summer; some forests ban campfires outside developed sites during restrictions.",
+        "wilderness_note": "Group size often limited to 8-12; permits may be required for overnight stays in some wildernesses.",
+        "dogs": "Allowed on most trails; leash or voice control varies by forest.",
+        "permits": "Self-issued wilderness permits common; some trailheads require quota permits."
+      }
+    },
+    {
+      "id": "usfs-wilderness",
+      "name": "U.S. Forest Service Wilderness",
+      "data_source": "USFS National Wilderness Preservation System boundaries",
+      "data_url": "https://data.fs.usda.gov/geodata/",
+      "live_alerts_url": "https://www.fs.usda.gov/alerts",
+      "notes": "Part of the National Wilderness Preservation System: Leave No Trace, no motors, no wheels. Check the specific wilderness for permits, quotas, and campfire rules.",
+      "typical_rules": {
+        "campfires": "Often prohibited above treeline or during restrictions; use a stove.",
+        "group_size": "Frequently limited to 8-12 people.",
+        "permits": "Self-issue or quota permits depending on the wilderness.",
+        "food_storage": "Bear canister or hang required in many western wildernesses."
+      }
+    },
+    {
+      "id": "nps",
+      "name": "National Park Service",
+      "data_source": "NPS Park Boundaries (Land Resources Division)",
+      "data_url": "https://irma.nps.gov/DataStore/",
+      "live_alerts_url": "https://www.nps.gov/aboutus/news/index.htm",
+      "notes": "Camping only in designated sites in most national parks; backcountry permits usually required. Rules are park-specific.",
+      "typical_rules": {
+        "dispersed_camping": "Rarely allowed; use designated campgrounds or permitted backcountry sites.",
+        "campfire_note": "Frequently restricted to established rings or banned above certain elevations.",
+        "dogs": "Usually restricted to roads and developed areas; BARK rules apply.",
+        "permits": "Wilderness/backcountry permits required for overnight trips in most parks."
+      }
+    },
+    {
+      "id": "state-parks",
+      "name": "State Parks",
+      "data_source": "PAD-US state park polygons (USGS GAP Analysis Project)",
+      "data_url": "https://www.usgs.gov/programs/gap-analysis-project/science/pad-us-data-download",
+      "live_alerts_url": "https://www.stateparks.org/state-park-websites/",
+      "notes": "Each state runs its own park system with its own camping, fire, dog, and permit rules. This entry is a pointer, not a substitute for the state agency's pages.",
+      "typical_rules": {
+        "camping": "Campground or designated sites only in most state parks.",
+        "fees": "Day-use and camping fees common.",
+        "dogs": "Usually allowed in campgrounds on leash; trails vary."
+      }
+    },
+    {
+      "id": "city-county-open-space",
+      "name": "City & County Open Space",
+      "data_source": "PAD-US local/regional park polygons (USGS GAP Analysis Project)",
+      "data_url": "https://www.usgs.gov/programs/gap-analysis-project/science/pad-us-data-download",
+      "live_alerts_url": "https://www.usgs.gov/programs/gap-analysis-project/science/pad-us-data-download",
+      "notes": "Open-space and nature preserves near cities often have sunrise-to-sunset hours, strict trail rules, and seasonal raptor-nesting closures. Dogs are commonly restricted or banned.",
+      "typical_rules": {
+        "hours": "Sunrise to sunset unless posted otherwise.",
+        "dogs": "Frequently prohibited or leash-only.",
+        "camping": "Almost never allowed.",
+        "closures": "Seasonal wildlife closures are common; obey posted signs."
+      }
+    }
+  ]
+}

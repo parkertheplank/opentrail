@@ -1,68 +1,97 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:maplibre_gl/maplibre_gl.dart';
 
+import '../catalog/catalog_route.dart';
+import '../catalog/trail_catalog_repository.dart';
+import '../catalog/trail_catalog_screen.dart';
+import '../lands/land_regulations.dart';
+import '../lands/land_regulations_sheet.dart';
+import '../lands/maplibre_feature_query.dart';
+import '../packs/app_pack_context.dart';
+import '../packs/pack_store.dart';
 import '../main.dart' show OfflineFirstBanner;
 
-/// Basemap styles for the style switcher.
+/// Basemap style options for the style switcher.
 ///
-/// In Phase 0 only the MapLibre demo style is a live URL; the others are
-/// honest placeholders for the Phase 1 pack pipeline (our own PMTiles for
-/// vector topo, USGS 3DEP-backed USGS Topo, legally-cacheable NAIP satellite,
-/// and the public-lands overlay from PAD-US/BLM/USFS).
+/// Topo Vector uses the MapLibre demo style until our own PMTiles style
+/// rendering lands. The public-lands overlay is gated on its pack being
+/// installed (the chip stays disabled otherwise — the app never offers a
+/// map it cannot honestly render or inspect).
 class MapStyleOption {
   const MapStyleOption({
     required this.label,
     required this.styleUrl,
-    this.available = false,
+    this.enabled = true,
   });
 
   final String label;
   final String? styleUrl;
-  final bool available;
+
+  /// Whether the option is selectable right now (pack installed).
+  final bool enabled;
 }
 
-const List<MapStyleOption> kMapStyles = [
-  MapStyleOption(
-    label: 'Topo Vector',
-    styleUrl: 'https://demotiles.maplibre.org/style.json',
-    available: true,
-  ),
-  MapStyleOption(label: 'USGS Topo', styleUrl: null),
-  MapStyleOption(label: 'NAIP Satellite', styleUrl: null),
-  MapStyleOption(label: 'Public Lands', styleUrl: null),
-];
+/// Offline pack badge state, derived from the real [PackStore].
+class PackBadgeState {
+  const PackBadgeState({required this.installedCount, this.error});
 
-/// Offline pack readiness placeholder. Phase 1 replaces this with the signed
-/// manifest + SHA-256 "Verify Offline Readiness" check from `opentrail-core`.
-class OfflinePackBadge extends StatelessWidget {
-  const OfflinePackBadge({super.key});
+  final int installedCount;
+  final String? error;
 
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-      decoration: BoxDecoration(
-        color: colors.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(Icons.cloud_off, size: 14, color: colors.primary),
-          const SizedBox(width: 4),
-          Text('Packs: not downloaded', style: theme.textTheme.labelSmall),
-        ],
-      ),
-    );
+  static const PackBadgeState loading = PackBadgeState(installedCount: 0);
+
+  factory PackBadgeState.errorState(String message) =>
+      PackBadgeState(installedCount: 0, error: message);
+
+  String get label {
+    if (error != null) return 'Packs: unknown';
+    if (installedCount == 0) return 'Packs: not downloaded';
+    return 'Packs: $installedCount installed';
+  }
+
+  IconData get icon {
+    if (error != null) return Icons.help_outline;
+    if (installedCount == 0) return Icons.cloud_off;
+    return Icons.cloud_done;
   }
 }
 
+/// Reads the badge state from the pack store.
+Future<PackBadgeState> readPackBadgeState(PackStore? store) async {
+  if (store == null) return PackBadgeState.errorState('not initialized');
+  try {
+    final packs = await store.installedPacks();
+    return PackBadgeState(installedCount: packs.length);
+  } on Exception catch (e) {
+    return PackBadgeState.errorState(e.toString());
+  }
+}
+
+/// Opens the offline trail catalog for the map screen. Production supplies
+/// the real repository when the catalog pack is installed; tests inject a
+/// factory over a test database.
+typedef TrailCatalogRepositoryFactory = TrailCatalogRepository Function();
+
 /// The main map screen: MapLibre view with a basemap style switcher,
-/// offline-readiness badge, and a permanent honesty footer.
+/// offline-readiness badge, trail catalog browsing, and tap-to-inspect
+/// public land (§3.4).
 class MapScreen extends StatefulWidget {
-  const MapScreen({super.key});
+  const MapScreen({
+    super.key,
+    this.packContextFuture,
+    this.catalogRepositoryFactory,
+  });
+
+  /// Resolves the app pack context (pack store, saved routes). Null in
+  /// production means "load from platform directories lazily"; tests inject
+  /// a completed future over a temp directory.
+  final Future<AppPackContext>? packContextFuture;
+
+  /// Opens the offline trail catalog.
+  final TrailCatalogRepositoryFactory? catalogRepositoryFactory;
 
   @override
   State<MapScreen> createState() => _MapScreenState();
@@ -70,36 +99,177 @@ class MapScreen extends StatefulWidget {
 
 class _MapScreenState extends State<MapScreen> {
   int _styleIndex = 0;
+  AppPackContext? _packContext;
+  PackBadgeState _badgeState = PackBadgeState.loading;
+  bool _landsPackInstalled = false;
+  MapLibreMapController? _mapController;
+  bool _catalogOpen = false;
+  final LandRegulationsRepository _landRegulationsRepository =
+      LandRegulationsRepository();
 
   static const CameraPosition _kInitialCamera = CameraPosition(
     target: LatLng(40.015, -105.2705),
     zoom: 11,
   );
 
-  void _onStyleSelected(int index) {
-    final option = kMapStyles[index];
-    if (!option.available) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('${option.label} pack ships with the Phase 1 pipeline'),
-          duration: const Duration(seconds: 2),
+  /// Style options with the current pack gating applied.
+  List<MapStyleOption> get _styleOptions => [
+        const MapStyleOption(
+          label: 'Topo Vector',
+          styleUrl: 'https://demotiles.maplibre.org/style.json',
         ),
-      );
+        const MapStyleOption(
+          label: 'Public Lands Overlay',
+          styleUrl: 'https://demotiles.maplibre.org/style.json',
+          enabled: false,
+        ).withEnabled(_landsPackInstalled),
+      ];
+
+  @override
+  void initState() {
+    super.initState();
+    _loadPackContext();
+  }
+
+  Future<void> _loadPackContext() async {
+    try {
+      final packContext =
+          await (widget.packContextFuture ?? AppPackContext.load());
+      if (!mounted) return;
+      setState(() => _packContext = packContext);
+      await _refreshPackState();
+    } on Exception catch (e) {
+      if (!mounted) return;
+      setState(() => _badgeState = PackBadgeState.errorState(e.toString()));
+    }
+  }
+
+  Future<void> _refreshPackState() async {
+    final packContext = _packContext;
+    if (packContext == null) return;
+    final state = await readPackBadgeState(packContext.packStore);
+    if (!mounted) return;
+    // The overlay style is only offered when the public-lands pack itself is
+    // installed, never because some other pack exists.
+    final packs = await packContext.packStore.installedPacks();
+    final landsInstalled = packs.any((p) =>
+        p.kind == 'pmtiles' &&
+        p.path.split(Platform.pathSeparator).last.startsWith('lands'));
+    if (!mounted) return;
+    setState(() {
+      _badgeState = state;
+      _landsPackInstalled = landsInstalled;
+    });
+  }
+
+  void _onStyleSelected(int index) {
+    final option = _styleOptions[index];
+    if (!option.enabled) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content:
+            Text('Public-lands overlay pack is not installed, so this style is '
+                'not available yet.'),
+        duration: Duration(seconds: 2),
+      ));
       return;
     }
     setState(() => _styleIndex = index);
   }
 
+  void _onMapCreated(MapLibreMapController controller) {
+    _mapController = controller;
+  }
+
+  /// Map tap: inspect public land under the point (§3.4). If no land
+  /// feature is under the tap, nothing noisy happens — the sheet only
+  /// appears when there is something to say.
+  Future<void> _onMapTap(LatLng point) async {
+    final packContext = _packContext;
+    if (packContext == null) return;
+    final query = _mapController == null
+        ? null
+        : MapLibrePublicLandsFeatureQuery(
+            controller: _mapController!,
+            isLayerLoaded: () => _landsPackInstalled,
+          );
+    if (query == null) return;
+    final inspector = PublicLandsInspector(
+      repository: _landRegulationsRepository,
+      featureQuery: query,
+    );
+    final outcome = await inspector.lookupAtPoint(
+      lat: point.latitude,
+      lon: point.longitude,
+    );
+    if (!mounted || !outcome.wasPublicLand) return;
+    await LandRegulationsSheet.show(context, outcome: outcome);
+  }
+
+  /// Opens the trail catalog sheet for the visible map area.
+  Future<void> _openTrailCatalog() async {
+    final controller = _mapController;
+    final packContext = _packContext;
+    if (controller == null ||
+        packContext == null ||
+        _catalogOpen ||
+        widget.catalogRepositoryFactory == null) {
+      return;
+    }
+    final bounds = await controller.getVisibleRegion();
+    if (!mounted) return;
+    _catalogOpen = true;
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (_) => TrailCatalogSheet(
+        controller: TrailCatalogController(
+          repository: widget.catalogRepositoryFactory!(),
+          savedRoutes: packContext.savedRoutes,
+        ),
+        area: CatalogBoundingBox(
+          minLat: bounds.southwest.latitude,
+          maxLat: bounds.northeast.latitude,
+          minLon: bounds.southwest.longitude,
+          maxLon: bounds.northeast.longitude,
+        ),
+        onRouteSelected: _drawRoute,
+      ),
+    );
+    _catalogOpen = false;
+  }
+
+  void _drawRoute(CatalogRoute route) {
+    final controller = _mapController;
+    if (controller == null) return;
+    final latLngs = [
+      for (var i = 0; i + 1 < route.points.length; i += 2)
+        LatLng(route.points[i], route.points[i + 1]),
+    ];
+    if (latLngs.isEmpty) return;
+    controller.addLine(
+      LineOptions(
+        geometry: latLngs,
+        lineColor: const Color(0xFF2E6B34).toHexStringRGB(),
+        lineWidth: 4.0,
+        lineOpacity: 0.9,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final options = _styleOptions;
     return Scaffold(
       body: Stack(
         children: [
           MapLibreMap(
-            styleString: kMapStyles[_styleIndex].styleUrl!,
+            styleString: options[_styleIndex].styleUrl!,
             initialCameraPosition: _kInitialCamera,
             myLocationEnabled: false,
+            onMapCreated: _onMapCreated,
+            onMapClick: (point, latLng) => _onMapTap(latLng),
           ),
           SafeArea(
             child: Column(
@@ -111,7 +281,7 @@ class _MapScreenState extends State<MapScreen> {
                     children: [
                       const OfflineFirstBanner(),
                       const Spacer(),
-                      const OfflinePackBadge(),
+                      OfflinePackBadge(state: _badgeState),
                     ],
                   ),
                 ),
@@ -121,17 +291,32 @@ class _MapScreenState extends State<MapScreen> {
                     scrollDirection: Axis.horizontal,
                     child: Row(
                       children: [
-                        for (var i = 0; i < kMapStyles.length; i++)
+                        for (var i = 0; i < options.length; i++)
                           Padding(
                             padding: const EdgeInsets.only(right: 8),
                             child: ChoiceChip(
-                              label: Text(kMapStyles[i].label),
+                              label: Text(options[i].label),
                               selected: _styleIndex == i,
-                              onSelected: (_) => _onStyleSelected(i),
+                              onSelected: options[i].enabled
+                                  ? (_) => _onStyleSelected(i)
+                                  : null,
                             ),
                           ),
                       ],
                     ),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                  child: Wrap(
+                    spacing: 8,
+                    children: [
+                      ActionChip(
+                        avatar: const Icon(Icons.route, size: 16),
+                        label: const Text('Trail catalog'),
+                        onPressed: _openTrailCatalog,
+                      ),
+                    ],
                   ),
                 ),
               ],
@@ -163,6 +348,42 @@ class _MapScreenState extends State<MapScreen> {
               ),
             ),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+extension on MapStyleOption {
+  MapStyleOption withEnabled(bool enabled) => MapStyleOption(
+        label: label,
+        styleUrl: styleUrl,
+        enabled: enabled,
+      );
+}
+
+/// Offline pack badge reflecting the real [PackStore] state.
+class OfflinePackBadge extends StatelessWidget {
+  const OfflinePackBadge({super.key, required this.state});
+
+  final PackBadgeState state;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      decoration: BoxDecoration(
+        color: colors.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(state.icon, size: 14, color: colors.primary),
+          const SizedBox(width: 4),
+          Text(state.label, style: theme.textTheme.labelSmall),
         ],
       ),
     );
