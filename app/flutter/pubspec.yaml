@@ -16,7 +16,6 @@ dependencies:
   # and style switcher are wired now.
   maplibre_gl: ^0.22.0
   path_provider: ^2.1.5
-  http: ^1.2.2
   sqlite3: ^3.9.3
   url_launcher: ^6.3.3
   crypto: ^3.0.8

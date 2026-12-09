@@ -9,7 +9,9 @@ void main() {
 /// OpenTrail app shell: Material 3, dark/light system theme, zero telemetry.
 ///
 /// The [home] parameter exists for widget tests and future flavor injection;
-/// production builds use [MapScreen].
+/// production builds use [MapScreen] with the catalog factory that opens the
+/// installed catalog pack (`<documents>/packs/catalog.sqlite`) when present
+/// and reports "catalog not installed" otherwise.
 class OpenTrailApp extends StatelessWidget {
   const OpenTrailApp({super.key, this.home});
 

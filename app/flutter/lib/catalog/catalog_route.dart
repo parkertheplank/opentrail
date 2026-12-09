@@ -1,14 +1,19 @@
 /// Trail catalog models and the catalog geometry decoder.
 ///
 /// The offline trail catalog (`catalog.sqlite`) is built by the Phase 1
-/// pipeline (§3.3). The `geometry` column is a little-endian binary blob:
-/// a `u32` point count followed by `f64 lat, f64 lon` pairs.
+/// pipeline (§3.3, schema version 2). The `geometry` column is a
+/// little-endian binary blob: a `u32` point count followed by `f64 lat,
+/// f64 lon` pairs.
 library;
 
 import 'dart:convert';
 import 'dart:typed_data';
 
-/// One trail route from the offline catalog.
+/// One trail route from the offline catalog (schema version 2).
+///
+/// A route may consist of several separate polylines (the pipeline writes
+/// one `routes` row per polyline, `segment_no` 0 being the longest); this
+/// model groups them, keyed by the stable `osm_id`.
 class CatalogRoute {
   const CatalogRoute({
     required this.id,
@@ -22,19 +27,25 @@ class CatalogRoute {
     required this.minLon,
     required this.maxLon,
     required this.tags,
-    required this.points,
+    required this.polylines,
   });
 
+  /// `routes.id` of the primary segment (`segment_no` 0, the longest
+  /// polyline). Catalog-internal ids are not stable across catalog rebuilds
+  /// — [osmId] is the stable key.
   final int id;
+
+  /// Stable OpenStreetMap way/relation id; the key saved routes use.
   final int osmId;
   final String name;
   final String ref;
 
-  /// Route distance in meters (may be 0 when the pipeline could not compute
-  /// it; the UI shows "—" honestly in that case).
+  /// Total distance of all polylines in meters (may be 0 when the pipeline
+  /// could not compute it; the UI shows "—" honestly in that case).
   final double distanceM;
   final bool isLoop;
 
+  /// Bounding box covering all polylines.
   final double minLat;
   final double maxLat;
   final double minLon;
@@ -43,8 +54,8 @@ class CatalogRoute {
   /// Route tags from `tags_json`.
   final Map<String, String> tags;
 
-  /// Decoded geometry, alternating lat/lon degrees.
-  final List<double> points;
+  /// The route's polylines, each as alternating lat/lon degrees.
+  final List<List<double>> polylines;
 
   String get displayName =>
       name.isNotEmpty ? name : (ref.isNotEmpty ? ref : 'Unnamed route');
@@ -66,6 +77,7 @@ Map<String, String> parseTagsJson(String? tagsJson) {
 ///
 /// Throws [FormatException] on truncated or malformed input; the catalog is
 /// a pipeline artifact and a corrupt geometry must not silently truncate.
+/// Trailing bytes the Rust encoder never produces are rejected as well.
 List<double> decodeGeometry(Uint8List blob) {
   if (blob.length < 4) {
     throw const FormatException('geometry blob shorter than the point count');
@@ -73,10 +85,10 @@ List<double> decodeGeometry(Uint8List blob) {
   final bytes = ByteData.sublistView(blob);
   final count = bytes.getUint32(0, Endian.little);
   final expectedBytes = 4 + count * 16;
-  if (blob.length < expectedBytes) {
+  if (blob.length != expectedBytes) {
     throw FormatException(
-        'geometry blob truncated: $count points need $expectedBytes bytes, '
-        'got ${blob.length}');
+        'geometry blob has wrong length: $count points need $expectedBytes '
+        'bytes, got ${blob.length}');
   }
   final points = <double>[];
   var offset = 4;

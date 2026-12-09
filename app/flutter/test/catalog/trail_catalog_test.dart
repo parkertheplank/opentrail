@@ -11,56 +11,100 @@ import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
 
 /// Builds a catalog.sqlite in a temp directory following the exact Phase 1
-/// schema from the pipeline contract.
+/// schema version 2 from the pipeline contract.
 File _buildCatalog({
   required List<_RouteSeed> routes,
+  String? schemaVersion = '2',
 }) {
   final dir = Directory.systemTemp.createTempSync('opentrail-catalog');
   addTearDown(() => dir.deleteSync(recursive: true));
   final file = File(p.join(dir.path, 'catalog.sqlite'));
   final db = sqlite3.open(file.path);
   db.execute('CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)');
+  db.execute("INSERT INTO meta(key, value) VALUES ('schema_version', ?)",
+      [schemaVersion]);
+  db.execute("INSERT INTO meta(key, value) VALUES ('built_at', "
+      "'2026-12-08T00:00:00Z')");
+  db.execute("INSERT INTO meta(key, value) VALUES ('source', 'test')");
   db.execute('''
     CREATE TABLE routes(
-      id INTEGER PRIMARY KEY, osm_id INTEGER, name TEXT, ref TEXT,
-      distance_m REAL, is_loop INTEGER,
-      min_lat REAL, max_lat REAL, min_lon REAL, max_lon REAL,
-      tags_json TEXT, geometry BLOB)
+      id INTEGER PRIMARY KEY, osm_id INTEGER NOT NULL,
+      segment_no INTEGER NOT NULL, name TEXT, ref TEXT,
+      distance_m REAL NOT NULL, is_loop INTEGER NOT NULL,
+      min_lat REAL NOT NULL, max_lat REAL NOT NULL,
+      min_lon REAL NOT NULL, max_lon REAL NOT NULL,
+      tags_json TEXT NOT NULL, geometry BLOB NOT NULL)
   ''');
+  db.execute('CREATE INDEX idx_routes_osm_id ON routes (osm_id)');
   db.execute(
       'CREATE VIRTUAL TABLE route_rtree USING rtree(id, min_lat, max_lat, min_lon, max_lon)');
 
   final insertRoute = db.prepare('''
-    INSERT INTO routes(id, osm_id, name, ref, distance_m, is_loop,
+    INSERT INTO routes(id, osm_id, segment_no, name, ref, distance_m, is_loop,
                        min_lat, max_lat, min_lon, max_lon, tags_json, geometry)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   ''');
   final insertRtree = db.prepare(
       'INSERT INTO route_rtree(id, min_lat, max_lat, min_lon, max_lon) VALUES (?, ?, ?, ?, ?)');
 
+  var rowId = 0;
   for (final route in routes) {
-    final geometry = encodeGeometry(route.points);
-    insertRoute.execute([
-      route.id,
-      route.osmId,
-      route.name,
-      route.ref,
-      route.distanceM,
-      route.isLoop ? 1 : 0,
-      route.minLat,
-      route.maxLat,
-      route.minLon,
-      route.maxLon,
-      route.tagsJson,
-      geometry,
-    ]);
-    insertRtree.execute(
-        [route.id, route.minLat, route.maxLat, route.minLon, route.maxLon]);
+    for (final segment in route.segments) {
+      final geometry = encodeGeometry(segment.points);
+      // Each polyline row gets its own routes.id (PRIMARY KEY); the R-tree
+      // references that row id.
+      rowId++;
+      insertRoute.execute([
+        rowId,
+        route.osmId,
+        segment.segmentNo,
+        route.name,
+        route.ref,
+        segment.distanceM,
+        route.isLoop ? 1 : 0,
+        segment.minLat,
+        segment.maxLat,
+        segment.minLon,
+        segment.maxLon,
+        route.tagsJson,
+        geometry,
+      ]);
+      // R-tree row for this polyline's own id (one per row; a polyline
+      // crossing the antimeridian is two rows with the same osm_id).
+      insertRtree.execute([
+        rowId,
+        segment.minLat,
+        segment.maxLat,
+        segment.minLon,
+        segment.maxLon
+      ]);
+    }
   }
   insertRoute.close();
   insertRtree.close();
   db.close();
   return file;
+}
+
+/// One polyline row of a route seed.
+class _SegmentSeed {
+  const _SegmentSeed({
+    required this.segmentNo,
+    required this.points,
+    required this.distanceM,
+    required this.minLat,
+    required this.maxLat,
+    required this.minLon,
+    required this.maxLon,
+  });
+
+  final int segmentNo;
+  final List<double> points;
+  final double distanceM;
+  final double minLat;
+  final double maxLat;
+  final double minLon;
+  final double maxLon;
 }
 
 class _RouteSeed {
@@ -69,28 +113,18 @@ class _RouteSeed {
     required this.osmId,
     required this.name,
     required this.ref,
-    required this.distanceM,
     required this.isLoop,
-    required this.minLat,
-    required this.maxLat,
-    required this.minLon,
-    required this.maxLon,
-    required this.points,
-    this.tagsJson = '{}',
+    required this.tagsJson,
+    required this.segments,
   });
 
   final int id;
   final int osmId;
   final String name;
   final String ref;
-  final double distanceM;
   final bool isLoop;
-  final double minLat;
-  final double maxLat;
-  final double minLon;
-  final double maxLon;
-  final List<double> points;
   final String tagsJson;
+  final List<_SegmentSeed> segments;
 }
 
 _RouteSeed _coloradoTrail() {
@@ -108,14 +142,19 @@ _RouteSeed _coloradoTrail() {
     osmId: 100200300,
     name: 'Flatiron Loop',
     ref: 'FR 700',
-    distanceM: 5200,
     isLoop: true,
-    minLat: 39.98,
-    maxLat: 40.00,
-    minLon: -105.30,
-    maxLon: -105.28,
-    points: points,
     tagsJson: '{"surface":"dirt","usage":"hiking"}',
+    segments: [
+      _SegmentSeed(
+        segmentNo: 0,
+        points: points,
+        distanceM: 5200,
+        minLat: 39.98,
+        maxLat: 40.00,
+        minLon: -105.30,
+        maxLon: -105.28,
+      ),
+    ],
   );
 }
 
@@ -127,13 +166,87 @@ _RouteSeed _distantTrail() {
     osmId: 100200301,
     name: 'Far Away Trail',
     ref: '',
-    distanceM: 12000,
     isLoop: false,
-    minLat: 45.0,
-    maxLat: 45.01,
-    minLon: -100.01,
-    maxLon: -100.0,
-    points: points,
+    tagsJson: '{}',
+    segments: [
+      _SegmentSeed(
+        segmentNo: 0,
+        points: points,
+        distanceM: 12000,
+        minLat: 45.0,
+        maxLat: 45.01,
+        minLon: -100.01,
+        maxLon: -100.0,
+      ),
+    ],
+  );
+}
+
+/// A route stored as two rows (two separate polylines) sharing one osm_id.
+_RouteSeed _splitTrail() {
+  return _RouteSeed(
+    id: 3,
+    osmId: 100200302,
+    name: 'Two Part Trail',
+    ref: 'TPT',
+    isLoop: false,
+    tagsJson: '{}',
+    segments: [
+      _SegmentSeed(
+        segmentNo: 0,
+        points: [40.10, -105.40, 40.11, -105.39],
+        distanceM: 2000,
+        minLat: 40.10,
+        maxLat: 40.11,
+        minLon: -105.40,
+        maxLon: -105.39,
+      ),
+      _SegmentSeed(
+        segmentNo: 1,
+        points: [40.20, -105.35, 40.21, -105.34],
+        distanceM: 3000,
+        minLat: 40.20,
+        maxLat: 40.21,
+        minLon: -105.35,
+        maxLon: -105.34,
+      ),
+    ],
+  );
+}
+
+/// A polyline crossing the antimeridian. SQLite's R-tree requires unique
+/// ids (verified: inserting the same id twice fails with a UNIQUE
+/// constraint), so the pipeline stores the two halves as two `routes` rows
+/// with the same `osm_id` and consecutive `segment_no` values, each with
+/// its own R-tree row on its side of the date line.
+_RouteSeed _antimeridianTrail() {
+  return _RouteSeed(
+    id: 4,
+    osmId: 100200303,
+    name: 'Date Line Trail',
+    ref: 'DLT',
+    isLoop: false,
+    tagsJson: '{}',
+    segments: [
+      _SegmentSeed(
+        segmentNo: 0,
+        points: [40.5, 179.5, 40.505, 179.9],
+        distanceM: 2000,
+        minLat: 40.5,
+        maxLat: 40.51,
+        minLon: 179.5,
+        maxLon: 180.0,
+      ),
+      _SegmentSeed(
+        segmentNo: 1,
+        points: [40.505, -179.9, 40.51, -179.5],
+        distanceM: 2000,
+        minLat: 40.5,
+        maxLat: 40.51,
+        minLon: -180.0,
+        maxLon: -179.5,
+      ),
+    ],
   );
 }
 
@@ -147,10 +260,10 @@ class _FakeSavedRoutes implements SavedRoutesRepository {
   Future<List<SavedRoute>> savedRoutes() async => _routes.values.toList();
 
   @override
-  Future<bool> save({required int routeId, required String name}) async {
-    final existed = _routes.containsKey(routeId);
-    _routes[routeId] = SavedRoute(
-      routeId: routeId,
+  Future<bool> save({required int osmId, required String name}) async {
+    final existed = _routes.containsKey(osmId);
+    _routes[osmId] = SavedRoute(
+      osmId: osmId,
       name: name,
       savedAt: '2026-12-08T00:00:00Z',
     );
@@ -158,13 +271,13 @@ class _FakeSavedRoutes implements SavedRoutesRepository {
   }
 
   @override
-  Future<bool> forget(int routeId) async {
-    final existed = _routes.remove(routeId) != null;
+  Future<bool> forget(int osmId) async {
+    final existed = _routes.remove(osmId) != null;
     return existed;
   }
 
   @override
-  Future<bool> isSaved(int routeId) async => _routes.containsKey(routeId);
+  Future<bool> isSaved(int osmId) async => _routes.containsKey(osmId);
 }
 
 void main() {
@@ -187,32 +300,73 @@ void main() {
     expect(() => decodeGeometry(blob.sublist(0, 3)), throwsFormatException);
   });
 
-  test('repository opens read-only and queries by bounding box via rtree', () {
-    final catalogFile =
-        _buildCatalog(routes: [_coloradoTrail(), _distantTrail()]);
+  test('trailing bytes in a geometry blob are rejected', () {
+    final blob = encodeGeometry([39.5, -105.5, 39.75, -105.25]);
+    // The Rust encoder never produces trailing bytes; one extra byte must
+    // be an error, not silent acceptance.
+    final withTrailing = Uint8List.fromList([...blob, 0]);
+    expect(() => decodeGeometry(withTrailing), throwsFormatException);
+  });
+
+  test('repository opens schema version 2 and rejects other versions', () {
+    final good = _buildCatalog(routes: [_coloradoTrail()]);
+    final repo = TrailCatalogRepository.open(good);
+    addTearDown(repo.close);
+    expect(repo.metaValue('schema_version'), '2');
+
+    final old = _buildCatalog(routes: [_coloradoTrail()], schemaVersion: '1');
+    expect(
+      () => TrailCatalogRepository.open(old),
+      throwsA(isA<CatalogException>()),
+    );
+
+    final unknown =
+        _buildCatalog(routes: [_coloradoTrail()], schemaVersion: '99');
+    expect(
+      () => TrailCatalogRepository.open(unknown),
+      throwsA(isA<CatalogException>()),
+    );
+  });
+
+  test('queries by bounding box via rtree and returns one entry per route', () {
+    final catalogFile = _buildCatalog(
+        routes: [_coloradoTrail(), _distantTrail(), _splitTrail()]);
     final repo = TrailCatalogRepository.open(catalogFile);
     addTearDown(repo.close);
-
-    expect(repo.metaValue('region'), isNull,
-        reason: 'meta table is empty here');
 
     // Box that contains the Colorado trail only.
     final routes = repo.routesInBoundingBox(const CatalogBoundingBox(
       minLat: 39.9,
-      maxLat: 40.1,
+      maxLat: 40.05,
       minLon: -105.4,
       maxLon: -105.2,
     ));
     expect(routes, hasLength(1));
     final route = routes.single;
-    expect(route.id, 1);
     expect(route.osmId, 100200300);
     expect(route.name, 'Flatiron Loop');
     expect(route.ref, 'FR 700');
     expect(route.isLoop, isTrue);
     expect(route.distanceM, 5200);
     expect(route.tags, {'surface': 'dirt', 'usage': 'hiking'});
-    expect(route.points, [39.98, -105.30, 39.99, -105.29, 40.00, -105.28]);
+    expect(route.polylines, [
+      [39.98, -105.30, 39.99, -105.29, 40.00, -105.28],
+    ]);
+
+    // A multi-polyline route is one list entry with the summed distance
+    // and all of its polylines.
+    final split = repo.routesInBoundingBox(const CatalogBoundingBox(
+      minLat: 40.05,
+      maxLat: 40.25,
+      minLon: -105.45,
+      maxLon: -105.30,
+    ));
+    expect(split, hasLength(1));
+    expect(split.single.osmId, 100200302);
+    expect(split.single.name, 'Two Part Trail');
+    expect(split.single.distanceM, 5000, reason: '2000 m + 3000 m');
+    expect(split.single.polylines, hasLength(2));
+
     // Box far away finds nothing.
     expect(
       repo
@@ -250,12 +404,36 @@ void main() {
     );
   });
 
-  test('routeById returns null for unknown ids', () {
-    final catalogFile = _buildCatalog(routes: [_coloradoTrail()]);
+  test('a viewport crossing the antimeridian finds the split route', () {
+    final catalogFile = _buildCatalog(routes: [_antimeridianTrail()]);
     final repo = TrailCatalogRepository.open(catalogFile);
     addTearDown(repo.close);
-    expect(repo.routeById(1), isNotNull);
-    expect(repo.routeById(999), isNull);
+
+    // minLon > maxLon: the viewport spans the antimeridian. Before the fix
+    // this returned no routes at all; now the two halves are queried and
+    // merged by id, so the route appears exactly once.
+    final routes = repo.routesInBoundingBox(const CatalogBoundingBox(
+      minLat: 40.0,
+      maxLat: 41.0,
+      minLon: 179.0,
+      maxLon: -179.0,
+    ));
+    expect(routes, hasLength(1));
+    expect(routes.single.osmId, 100200303);
+    expect(routes.single.name, 'Date Line Trail');
+  });
+
+  test('routeByOsmId looks up by the stable osm id across segments', () {
+    final catalogFile =
+        _buildCatalog(routes: [_coloradoTrail(), _splitTrail()]);
+    final repo = TrailCatalogRepository.open(catalogFile);
+    addTearDown(repo.close);
+
+    final route = repo.routeByOsmId(100200302);
+    expect(route, isNotNull);
+    expect(route!.name, 'Two Part Trail');
+    expect(route.polylines, hasLength(2));
+    expect(repo.routeByOsmId(999), isNull);
   });
 
   test('opening a missing or non-catalog file throws a clear error', () {
@@ -275,7 +453,8 @@ void main() {
     );
   });
 
-  test('saved routes repository stores and removes references', () async {
+  test('saved routes repository stores and removes references by osm id',
+      () async {
     final dir = Directory.systemTemp.createTempSync('opentrail-saved');
     addTearDown(() => dir.deleteSync(recursive: true));
     final repo = FileSavedRoutesRepository(
@@ -283,27 +462,27 @@ void main() {
       now: () => DateTime.utc(2026, 12, 8, 12, 0),
     );
 
-    expect(await repo.isSaved(1), isFalse);
-    expect(await repo.save(routeId: 1, name: 'Flatiron Loop'), isTrue);
-    expect(await repo.save(routeId: 1, name: 'Flatiron Loop'), isFalse,
+    expect(await repo.isSaved(100200300), isFalse);
+    expect(await repo.save(osmId: 100200300, name: 'Flatiron Loop'), isTrue);
+    expect(await repo.save(osmId: 100200300, name: 'Flatiron Loop'), isFalse,
         reason: 'second save is not new');
-    expect(await repo.isSaved(1), isTrue);
+    expect(await repo.isSaved(100200300), isTrue);
     final saved = await repo.savedRoutes();
     expect(saved, hasLength(1));
-    expect(saved.single.routeId, 1);
+    expect(saved.single.osmId, 100200300);
     expect(saved.single.name, 'Flatiron Loop');
     expect(saved.single.savedAt, '2026-12-08T12:00:00.000Z');
 
-    expect(await repo.forget(1), isTrue);
-    expect(await repo.forget(1), isFalse);
+    expect(await repo.forget(100200300), isTrue);
+    expect(await repo.forget(100200300), isFalse);
     expect(await repo.savedRoutes(), isEmpty);
   });
 
   testWidgets(
       'trail catalog sheet renders route list with name, distance '
       'and loop badge', (tester) async {
-    final catalogFile =
-        _buildCatalog(routes: [_coloradoTrail(), _distantTrail()]);
+    final catalogFile = _buildCatalog(
+        routes: [_coloradoTrail(), _distantTrail(), _splitTrail()]);
     final repo = TrailCatalogRepository.open(catalogFile);
     addTearDown(repo.close);
     final dir = Directory.systemTemp.createTempSync('opentrail-saved-w');
@@ -323,7 +502,7 @@ void main() {
           ),
           area: const CatalogBoundingBox(
             minLat: 39.9,
-            maxLat: 40.1,
+            maxLat: 40.05,
             minLon: -105.4,
             maxLon: -105.2,
           ),
@@ -333,9 +512,11 @@ void main() {
     ));
     await tester.pump();
 
-    // The far trail is filtered out; the Colorado trail shows.
+    // The far trail and the two-part trail are filtered out; the Colorado
+    // trail shows.
     expect(find.text('Flatiron Loop'), findsOneWidget);
     expect(find.text('Far Away Trail'), findsNothing);
+    expect(find.text('Two Part Trail'), findsNothing);
     expect(find.text('5.2 km · 3.2 mi · FR 700'), findsOneWidget);
     // Loop badge icon.
     expect(find.byIcon(Icons.sync), findsOneWidget);
@@ -344,7 +525,7 @@ void main() {
     await tester.tap(find.text('Flatiron Loop'));
     await tester.pump();
     expect(selected, isNotNull);
-    expect(selected!.id, 1);
+    expect(selected!.osmId, 100200300);
   });
 
   testWidgets('route detail sheet shows tags and saves for offline',
@@ -354,7 +535,7 @@ void main() {
     addTearDown(repo.close);
     final savedRoutes = _FakeSavedRoutes();
 
-    final route = repo.routeById(1)!;
+    final route = repo.routeByOsmId(100200300)!;
     await tester.pumpWidget(MaterialApp(
       home: Scaffold(
         body: SingleChildScrollView(
@@ -382,7 +563,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byIcon(Icons.delete_outline), findsOneWidget,
         reason: 'saved state offers removal');
-    expect(await savedRoutes.isSaved(1), isTrue);
+    // Saved references key on the stable osm id, not the catalog row id.
+    expect(await savedRoutes.isSaved(100200300), isTrue);
     // The unencrypted temp store keeps only route references (name + id),
     // never geometry or recorded GPS tracks.
     expect(find.textContaining('unencrypted'), findsOneWidget,

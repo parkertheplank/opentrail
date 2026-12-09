@@ -23,24 +23,28 @@ import '../support/async_mutex.dart';
 import '../support/backup_exclusion.dart';
 
 /// One saved route reference.
+///
+/// Routes are keyed by their stable OpenStreetMap id ([osmId]); catalog-
+/// internal row numbers change on every catalog rebuild and must never be
+/// persisted.
 class SavedRoute {
   const SavedRoute({
-    required this.routeId,
+    required this.osmId,
     required this.name,
     required this.savedAt,
   });
 
-  final int routeId;
+  final int osmId;
   final String name;
 
   /// RFC 3339 timestamp when the route was saved.
   final String savedAt;
 
   Map<String, Object?> toJson() =>
-      {'route_id': routeId, 'name': name, 'saved_at': savedAt};
+      {'osm_id': osmId, 'name': name, 'saved_at': savedAt};
 
   static SavedRoute fromJson(Map<String, Object?> json) => SavedRoute(
-        routeId: (json['route_id'] as num).toInt(),
+        osmId: (json['osm_id'] as num).toInt(),
         name: json['name'] as String,
         savedAt: json['saved_at'] as String,
       );
@@ -52,13 +56,13 @@ abstract interface class SavedRoutesRepository {
   Future<List<SavedRoute>> savedRoutes();
 
   /// Stores a route; returns true when it was newly added.
-  Future<bool> save({required int routeId, required String name});
+  Future<bool> save({required int osmId, required String name});
 
   /// Removes a saved route; returns true when it existed.
-  Future<bool> forget(int routeId);
+  Future<bool> forget(int osmId);
 
-  /// Whether [routeId] is saved.
-  Future<bool> isSaved(int routeId);
+  /// Whether [osmId] is saved.
+  Future<bool> isSaved(int osmId);
 }
 
 /// Temporary, **unencrypted** file-backed implementation (see library docs).
@@ -90,7 +94,7 @@ class FileSavedRoutesRepository implements SavedRoutesRepository {
       final map = <int, SavedRoute>{};
       for (final entry in list) {
         final route = SavedRoute.fromJson(entry! as Map<String, Object?>);
-        map[route.routeId] = route;
+        map[route.osmId] = route;
       }
       return map;
     } on FormatException {
@@ -148,24 +152,23 @@ class FileSavedRoutesRepository implements SavedRoutesRepository {
   }
 
   @override
-  Future<bool> save({required int routeId, required String name}) =>
+  Future<bool> save({required int osmId, required String name}) =>
       _lock.run(() async {
         final routes = await _loadUnlocked();
-        final existed = routes.containsKey(routeId);
-        routes[routeId] = SavedRoute(
-          routeId: routeId,
+        final existed = routes.containsKey(osmId);
+        routes[osmId] = SavedRoute(
+          osmId: osmId,
           name: name,
-          savedAt:
-              existed ? routes[routeId]!.savedAt : _now().toIso8601String(),
+          savedAt: existed ? routes[osmId]!.savedAt : _now().toIso8601String(),
         );
         await _writeUnlocked(routes);
         return !existed;
       });
 
   @override
-  Future<bool> forget(int routeId) => _lock.run(() async {
+  Future<bool> forget(int osmId) => _lock.run(() async {
         final routes = await _loadUnlocked();
-        final existed = routes.remove(routeId) != null;
+        final existed = routes.remove(osmId) != null;
         if (existed) {
           await _writeUnlocked(routes);
         }
@@ -173,6 +176,5 @@ class FileSavedRoutesRepository implements SavedRoutesRepository {
       });
 
   @override
-  Future<bool> isSaved(int routeId) async =>
-      (await _load()).containsKey(routeId);
+  Future<bool> isSaved(int osmId) async => (await _load()).containsKey(osmId);
 }

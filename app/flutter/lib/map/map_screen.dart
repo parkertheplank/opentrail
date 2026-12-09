@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:maplibre_gl/maplibre_gl.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 
 import '../catalog/catalog_route.dart';
 import '../catalog/trail_catalog_repository.dart';
@@ -73,7 +75,17 @@ Future<PackBadgeState> readPackBadgeState(PackStore? store) async {
 /// Opens the offline trail catalog for the map screen. Production supplies
 /// the real repository when the catalog pack is installed; tests inject a
 /// factory over a test database.
-typedef TrailCatalogRepositoryFactory = TrailCatalogRepository Function();
+typedef TrailCatalogRepositoryFactory = Future<TrailCatalogRepository>
+    Function();
+
+/// Default production factory: opens the catalog pack installed under the
+/// app documents directory, or throws [CatalogException] ("catalog not
+/// installed") when it is missing.
+Future<TrailCatalogRepository> openInstalledCatalog() async {
+  final documents = await getApplicationDocumentsDirectory();
+  final file = File(p.join(documents.path, 'packs', 'catalog.sqlite'));
+  return TrailCatalogRepository.open(file);
+}
 
 /// The main map screen: MapLibre view with a basemap style switcher,
 /// offline-readiness badge, trail catalog browsing, and tap-to-inspect
@@ -103,6 +115,7 @@ class _MapScreenState extends State<MapScreen> {
   PackBadgeState _badgeState = PackBadgeState.loading;
   bool _landsPackInstalled = false;
   MapLibreMapController? _mapController;
+  List<Line> _activeRouteLines = const [];
   bool _catalogOpen = false;
   final LandRegulationsRepository _landRegulationsRepository =
       LandRegulationsRepository();
@@ -206,55 +219,78 @@ class _MapScreenState extends State<MapScreen> {
   }
 
   /// Opens the trail catalog sheet for the visible map area.
+  ///
+  /// When no catalog pack is installed (the factory fails to open one),
+  /// a "catalog not installed" message is shown instead of doing nothing.
   Future<void> _openTrailCatalog() async {
     final controller = _mapController;
     final packContext = _packContext;
-    if (controller == null ||
-        packContext == null ||
-        _catalogOpen ||
-        widget.catalogRepositoryFactory == null) {
-      return;
-    }
+    if (controller == null || packContext == null || _catalogOpen) return;
     final bounds = await controller.getVisibleRegion();
     if (!mounted) return;
     _catalogOpen = true;
-    await showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      isScrollControlled: true,
-      builder: (_) => TrailCatalogSheet(
-        controller: TrailCatalogController(
-          repository: widget.catalogRepositoryFactory!(),
-          savedRoutes: packContext.savedRoutes,
+    try {
+      final open = widget.catalogRepositoryFactory ?? openInstalledCatalog;
+      final repository = await open();
+      if (!mounted) return;
+      await showModalBottomSheet<void>(
+        context: context,
+        showDragHandle: true,
+        isScrollControlled: true,
+        builder: (_) => TrailCatalogSheet(
+          controller: TrailCatalogController(
+            repository: repository,
+            savedRoutes: packContext.savedRoutes,
+          ),
+          area: CatalogBoundingBox(
+            minLat: bounds.southwest.latitude,
+            maxLat: bounds.northeast.latitude,
+            minLon: bounds.southwest.longitude,
+            maxLon: bounds.northeast.longitude,
+          ),
+          onRouteSelected: _drawRoute,
         ),
-        area: CatalogBoundingBox(
-          minLat: bounds.southwest.latitude,
-          maxLat: bounds.northeast.latitude,
-          minLon: bounds.southwest.longitude,
-          maxLon: bounds.northeast.longitude,
-        ),
-        onRouteSelected: _drawRoute,
-      ),
-    );
-    _catalogOpen = false;
+      );
+    } on CatalogException {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Trail catalog is not installed. Install a regional '
+              'pack that includes the catalog to browse trails here.'),
+          duration: Duration(seconds: 3),
+        ));
+      }
+    } finally {
+      _catalogOpen = false;
+    }
   }
 
-  void _drawRoute(CatalogRoute route) {
+  /// Draws the selected route's polylines (one line per separate part),
+  /// replacing the previously drawn route's lines so taps do not stack
+  /// lines on the map.
+  Future<void> _drawRoute(CatalogRoute route) async {
     final controller = _mapController;
     if (controller == null) return;
-    final latLngs = [
-      for (var i = 0; i + 1 < route.points.length; i += 2)
-        LatLng(route.points[i], route.points[i + 1]),
-    ];
-    if (latLngs.isEmpty) return;
-    controller.addLine(
-      LineOptions(
-        geometry: latLngs,
-        lineColor: const Color(0xFF2E6B34).toHexStringRGB(),
-        lineWidth: 4.0,
-        lineOpacity: 0.9,
-      ),
-    );
+    final previous = _activeRouteLines;
+    final lines = <Line>[];
+    for (final polyline in route.polylines) {
+      final geometry = [
+        for (var i = 0; i + 1 < polyline.length; i += 2)
+          LatLng(polyline[i], polyline[i + 1]),
+      ];
+      if (geometry.length < 2) continue;
+      lines.add(await controller.addLine(
+        LineOptions(
+          geometry: geometry,
+          lineColor: const Color(0xFF2E6B34).toHexStringRGB(),
+          lineWidth: 4.0,
+          lineOpacity: 0.9,
+        ),
+      ));
+    }
+    _activeRouteLines = lines;
+    for (final old in previous) {
+      await controller.removeLine(old);
+    }
   }
 
   @override
