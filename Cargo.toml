@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core/opentrail-core", "pipeline/cli"]
+members = ["core/opentrail-core", "core/opentrail-vault", "pipeline/cli"]
 
 [workspace.package]
 version = "0.1.0"
