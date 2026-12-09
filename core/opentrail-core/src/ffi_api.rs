@@ -376,24 +376,23 @@ pub struct GpxDocument {
     pub points: Vec<GpxPoint>,
 }
 
-/// Parses, sanitizes, and privacy-trims GPX text in one call:
-/// trims `trim_start_m` meters from the start and `trim_end_m` meters from
-/// the end of the track, and optionally strips absolute timestamps in favor
-/// of elapsed seconds (the mandatory Privacy Trim Gate, §6.3).
+/// Parses, sanitizes, and privacy-trims GPX text in one call. This is the
+/// mandatory Privacy Trim Gate (§6.3): absolute timestamps are always
+/// stripped in favor of elapsed seconds, and `trim_start_m` / `trim_end_m`
+/// meters are cut from the start and end of the track.
+///
+/// Trims are validated here: they must be finite and at least
+/// [`geo_io::MIN_TRIM_M`] meters (privacy default 200–500 m). A NaN or
+/// negative trim is an error, and a track shorter than the two trims is an
+/// error — no degraded "partial privacy" output is ever produced.
 pub fn sanitize_and_privacy_trim_gpx(
     xml: String,
     trim_start_m: f64,
     trim_end_m: f64,
-    strip_timestamps: bool,
 ) -> Result<GpxDocument, FfiError> {
     let mut sanitized = parse_and_sanitize_gpx(&xml).map_err(|e| FfiError::Core(e.to_string()))?;
-    apply_privacy_trim(
-        &mut sanitized.points,
-        trim_start_m,
-        trim_end_m,
-        strip_timestamps,
-    )
-    .map_err(|e| FfiError::InvalidInput(e.to_string()))?;
+    apply_privacy_trim(&mut sanitized.points, trim_start_m, trim_end_m)
+        .map_err(|e| FfiError::InvalidInput(e.to_string()))?;
     let points = sanitized
         .points
         .iter()
@@ -600,31 +599,50 @@ mod tests {
   <trk><name>Evening Loop &amp; Run</name>
   <trkseg>
     <trkpt lat="45.0000" lon="0.0000"><ele>100</ele><time>2026-05-01T08:00:00Z</time></trkpt>
-    <trkpt lat="45.0001" lon="0.0000"><ele>110</ele><time>2026-05-01T08:01:00Z</time></trkpt>
-    <trkpt lat="45.0002" lon="0.0000"><ele>120</ele><time>2026-05-01T08:02:00Z</time></trkpt>
+    <trkpt lat="45.0000" lon="0.0700"><ele>110</ele><time>2026-05-01T08:01:00Z</time></trkpt>
+    <trkpt lat="45.0000" lon="0.1400"><ele>120</ele><time>2026-05-01T08:02:00Z</time></trkpt>
   </trkseg></trk>
 </gpx>"#;
 
     #[test]
     fn sanitize_and_privacy_trim_gpx_end_to_end() {
-        let doc = sanitize_and_privacy_trim_gpx(SAMPLE_GPX.to_string(), 0.0, 0.0, true)
-            .expect("sanitize");
+        let doc =
+            sanitize_and_privacy_trim_gpx(SAMPLE_GPX.to_string(), 200.0, 200.0).expect("sanitize");
         assert!(doc.has_name);
         assert!(
             !doc.name.contains('<'),
             "markup must be stripped: {}",
             doc.name
         );
+        // Timestamps are stripped unconditionally, in favor of elapsed
+        // seconds; the 3-point sample track is ~11 km long, so 200 m trims
+        // leave two interpolated cut points plus the middle point.
         assert_eq!(doc.points.len(), 3);
-        // Timestamps stripped to elapsed seconds.
         assert!(!doc.points[0].has_time);
         assert!(doc.points[0].has_elapsed);
-        assert!(doc.points[2].elapsed_s > doc.points[0].elapsed_s);
+        assert_eq!(doc.points[0].elapsed_s, 0.0);
+        // Cut points carry interpolated elevation.
         assert!(doc.points[0].has_elevation);
-        assert!((doc.points[2].elevation_m - 120.0).abs() < 1e-9);
+        assert!((doc.points[0].elevation_m - 100.0).abs() < 1.0);
+        assert!((doc.points[1].elevation_m - 110.0).abs() < 1e-9);
+        assert!(doc.points[2].elapsed_s > doc.points[1].elapsed_s);
+
+        // Sub-minimum, negative, and NaN trims are rejected by the gate.
+        assert!(matches!(
+            sanitize_and_privacy_trim_gpx(SAMPLE_GPX.to_string(), 0.0, 200.0),
+            Err(FfiError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            sanitize_and_privacy_trim_gpx(SAMPLE_GPX.to_string(), -1.0, 200.0),
+            Err(FfiError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            sanitize_and_privacy_trim_gpx(SAMPLE_GPX.to_string(), f64::NAN, 200.0),
+            Err(FfiError::InvalidInput(_))
+        ));
 
         // Malformed input errors through the facade.
-        assert!(sanitize_and_privacy_trim_gpx("<not-gpx/>".to_string(), 0.0, 0.0, false).is_err());
+        assert!(sanitize_and_privacy_trim_gpx("<not-gpx/>".to_string(), 200.0, 200.0).is_err());
     }
 
     fn sample_manifest() -> PackManifest {

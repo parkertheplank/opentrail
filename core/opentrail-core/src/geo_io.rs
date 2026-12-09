@@ -80,6 +80,8 @@ pub enum GpxError {
     InvalidCoordinate { index: usize, reason: String },
     #[error("GPX parse error: {0}")]
     Parse(String),
+    #[error("privacy trim requires a finite, non-negative trim of at least {min:.0} m")]
+    InvalidTrim { min: f64 },
     #[error(
         "track is {total:.0} m long, shorter than the requested trims ({start:.0} m + {end:.0} m); the Privacy Trim Gate never publishes a degraded track"
     )]
@@ -223,39 +225,79 @@ pub fn sanitize_text(text: &str) -> Option<String> {
     }
 }
 
+/// The minimum Privacy Trim Gate buffer, in meters. Planned product default
+/// is 200–500 m; 200 m is the floor every caller must honor unless it uses
+/// [`TrimOverride`] explicitly.
+pub const MIN_TRIM_M: f64 = 200.0;
+
 /// Applies the mandatory **Privacy Trim Gate** (§6.3): cuts `trim_start_m`
 /// meters from the start and `trim_end_m` meters from the end of `track` by
 /// cumulative geodesic distance, cuts the line at *exactly* those distances
 /// by interpolating along the track, drops every retained point that lies
-/// within the trim radius of the original first or last point, and (when
-/// `strip_timestamps` is set) strips absolute timestamps in favor of
-/// elapsed seconds since the first retained point.
+/// within the trim radius of the original first or last point, and strips
+/// absolute timestamps (replacing them with elapsed seconds since the first
+/// retained point).
 ///
-/// The gate never clamps the trims, re-adds neighboring points, or returns
-/// an empty/near-empty track: it fails with [`GpxError::TrimExceedsTrack`]
-/// when the track is shorter than the two trims, or
-/// [`GpxError::TrimLeftTooFewPoints`] when nothing usable remains.
+/// Timestamp stripping is unconditional: a published track must never carry
+/// absolute times. Trims must be finite and at least [`MIN_TRIM_M`]; the
+/// gate never clamps, re-adds neighboring points, or returns an
+/// empty/near-empty track — instead it fails with
+/// [`GpxError::TrimExceedsTrack`] when the track is shorter than the two
+/// trims, or [`GpxError::TrimLeftTooFewPoints`] when nothing usable remains.
 pub fn apply_privacy_trim(
     track: &mut Vec<TrackPoint>,
     trim_start_m: f64,
     trim_end_m: f64,
-    strip_timestamps: bool,
 ) -> Result<(), GpxError> {
-    *track = privacy_trim(track, trim_start_m, trim_end_m, strip_timestamps)?;
+    validate_trim(trim_start_m)?;
+    validate_trim(trim_end_m)?;
+    *track = privacy_trim(track, trim_start_m, trim_end_m)?;
     Ok(())
 }
 
-/// The trim algorithm proper. Non-finite or negative trims are clamped to
-/// zero (hard validation of the trim arguments is a separate, stricter
-/// layer).
+/// Applies the Privacy Trim Gate with an explicit, named override of the
+/// minimum trim, for vetted callers only (for example an import preview that
+/// must show the user what would be trimmed).
+///
+/// Even through the override, a NaN or negative trim is an error; only
+/// buffers smaller than [`MIN_TRIM_M`] (but still non-negative and finite)
+/// become possible.
+pub fn apply_privacy_trim_with_override(
+    track: &mut Vec<TrackPoint>,
+    reduced: TrimOverride,
+) -> Result<(), GpxError> {
+    if !reduced.trim_start_m.is_finite() || reduced.trim_start_m < 0.0 {
+        return Err(GpxError::InvalidTrim { min: 0.0 });
+    }
+    if !reduced.trim_end_m.is_finite() || reduced.trim_end_m < 0.0 {
+        return Err(GpxError::InvalidTrim { min: 0.0 });
+    }
+    *track = privacy_trim(track, reduced.trim_start_m, reduced.trim_end_m)?;
+    Ok(())
+}
+
+/// An explicit, named request to trim less than the default
+/// [`MIN_TRIM_M`] minimum. Exists so that reduced trimming is visible and
+/// greppable at the call site instead of hiding behind `0`-valued arguments.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrimOverride {
+    pub trim_start_m: f64,
+    pub trim_end_m: f64,
+}
+
+fn validate_trim(trim_m: f64) -> Result<(), GpxError> {
+    if !trim_m.is_finite() || trim_m < MIN_TRIM_M {
+        return Err(GpxError::InvalidTrim { min: MIN_TRIM_M });
+    }
+    Ok(())
+}
+
+/// The trim algorithm proper. Assumes both trims are finite and non-negative.
 fn privacy_trim(
     track: &[TrackPoint],
     trim_start_m: f64,
     trim_end_m: f64,
-    strip_timestamps: bool,
 ) -> Result<Vec<TrackPoint>, GpxError> {
-    let trim_start_m = trim_start_m.max(0.0);
-    let trim_end_m = trim_end_m.max(0.0);
     if track.len() < 2 {
         return Err(GpxError::TrimExceedsTrack {
             total: 0.0,
@@ -337,10 +379,11 @@ fn privacy_trim(
     let mut retained: Vec<TrackPoint> = Vec::new();
     let mut retained_time: Vec<Option<i64>> = Vec::new();
     let mut push = |point: TrackPoint, time: Option<i64>| {
-        // The point's absolute timestamp is kept here; the strip step below
-        // drops it when `strip_timestamps` is set. Cut points carry no
-        // timestamp of their own (`time` is only used for elapsed seconds).
+        // Absolute timestamps are always dropped from the output; `time` is
+        // only used to compute elapsed seconds (cut points carry none of
+        // their own).
         retained.push(TrackPoint {
+            time_unix_s: None,
             elapsed_s: None,
             ..point
         });
@@ -392,19 +435,17 @@ fn privacy_trim(
         return Err(GpxError::TrimLeftTooFewPoints);
     }
 
-    if strip_timestamps {
-        // Elapsed seconds since the first retained point (from the retained
-        // timestamps, which are dropped afterwards). This is genuinely
-        // time-based: the previous implementation stored cumulative
-        // *meters* here, so two points 1.1 km apart reported 1111 "seconds".
-        let base = retained_time[0];
-        for (i, point) in retained.iter_mut().enumerate() {
-            point.elapsed_s = match (base, retained_time[i]) {
-                (Some(base_t), Some(t)) => Some((t - base_t) as f64),
-                _ => None,
-            };
-            point.time_unix_s = None;
-        }
+    // Elapsed seconds since the first retained point (from the retained
+    // timestamps, which are dropped afterwards). This is genuinely
+    // time-based: the previous implementation stored cumulative *meters*
+    // here, so two points 1.1 km apart reported 1111 "seconds".
+    let base = retained_time[0];
+    for (i, point) in retained.iter_mut().enumerate() {
+        point.elapsed_s = match (base, retained_time[i]) {
+            (Some(base_t), Some(t)) => Some((t - base_t) as f64),
+            _ => None,
+        };
+        point.time_unix_s = None;
     }
 
     Ok(retained)
@@ -588,7 +629,7 @@ mod tests {
         let mut track = synthetic_track();
         // 11 points, ~111 m apart, ~1113 m total: 300 m off each end keeps
         // the 5 interior points plus the two interpolated cut points.
-        apply_privacy_trim(&mut track, 300.0, 300.0, true).expect("trim");
+        apply_privacy_trim(&mut track, 300.0, 300.0).expect("trim");
         assert_eq!(track.len(), 7, "5 interior + 2 cut points");
         // First retained point is the cut 300 m from the original start.
         let start_cut_lon = 300.0 / M_PER_DEG_EQ;
@@ -609,13 +650,43 @@ mod tests {
     }
 
     #[test]
-    fn privacy_trim_keeps_timestamps_when_not_stripping() {
+    fn privacy_trim_rejects_small_nan_and_negative_trims() {
         let mut track = synthetic_track();
-        apply_privacy_trim(&mut track, 300.0, 300.0, false).expect("trim");
-        // track[0] is the interpolated start cut (no timestamp of its own);
-        // the original points keep theirs.
-        assert!(track[1].time_unix_s.is_some());
-        assert!(track.iter().all(|p| p.elapsed_s.is_none()));
+        for (start, end) in [(0.0, 300.0), (100.0, 300.0), (-1.0, 300.0)] {
+            let err = apply_privacy_trim(&mut track, start, end).unwrap_err();
+            assert!(
+                matches!(err, GpxError::InvalidTrim { .. }),
+                "got {err:?} for ({start}, {end})"
+            );
+        }
+        let err = apply_privacy_trim(&mut track, f64::NAN, 300.0).unwrap_err();
+        assert!(matches!(err, GpxError::InvalidTrim { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn privacy_trim_override_allows_smaller_but_not_negative() {
+        let mut track = synthetic_track();
+        // The named override permits buffers below the 200 m minimum.
+        apply_privacy_trim_with_override(
+            &mut track,
+            TrimOverride {
+                trim_start_m: 50.0,
+                trim_end_m: 50.0,
+            },
+        )
+        .expect("override trim");
+        assert_eq!(track.len(), 11, "points within 50 m survive");
+        // But a negative or NaN override value is still an error.
+        let mut track = synthetic_track();
+        let err = apply_privacy_trim_with_override(
+            &mut track,
+            TrimOverride {
+                trim_start_m: -1.0,
+                trim_end_m: 50.0,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, GpxError::InvalidTrim { .. }), "got {err:?}");
     }
 
     #[test]
@@ -624,7 +695,7 @@ mod tests {
         // 220 m from each end lands between points (spacing ~111 m): the
         // cut must interpolate new boundary points instead of re-adding the
         // neighbouring original ones.
-        apply_privacy_trim(&mut track, 220.0, 220.0, true).expect("trim");
+        apply_privacy_trim(&mut track, 220.0, 220.0).expect("trim");
         assert_eq!(track.len(), 9, "2 interpolated cuts + 7 interior");
         // First retained point sits 220 m from the original start.
         let expected_lon = 220.0 / M_PER_DEG_EQ;
@@ -638,7 +709,7 @@ mod tests {
     #[test]
     fn privacy_trim_strips_timestamps_to_elapsed_seconds() {
         let mut track = synthetic_track();
-        apply_privacy_trim(&mut track, 220.0, 220.0, true).expect("trim");
+        apply_privacy_trim(&mut track, 220.0, 220.0).expect("trim");
         assert!(track.iter().all(|p| p.time_unix_s.is_none()));
         assert_eq!(track[0].elapsed_s, Some(0.0));
         // Points are 60 s apart; the last retained point (the interpolated
@@ -657,7 +728,7 @@ mod tests {
     #[test]
     fn privacy_trim_rejects_over_trim() {
         let mut track = synthetic_track();
-        let err = apply_privacy_trim(&mut track, 10_000.0, 10_000.0, true).unwrap_err();
+        let err = apply_privacy_trim(&mut track, 10_000.0, 10_000.0).unwrap_err();
         assert!(
             matches!(err, GpxError::TrimExceedsTrack { .. }),
             "got {err:?}"
@@ -696,7 +767,7 @@ mod tests {
                 elapsed_s: None,
             },
         ];
-        apply_privacy_trim(&mut track, 500.0, 500.0, true).expect("trim");
+        apply_privacy_trim(&mut track, 500.0, 500.0).expect("trim");
         assert_eq!(track.len(), 3, "two cut points plus the middle point");
         for point in &track {
             assert_ne!(point.coord.lon, 0.0, "start point must be gone");
@@ -749,7 +820,7 @@ mod tests {
                 elapsed_s: None,
             },
         ];
-        apply_privacy_trim(&mut loop_track, 500.0, 500.0, true).expect("trim");
+        apply_privacy_trim(&mut loop_track, 500.0, 500.0).expect("trim");
         // The point 6.8 m from the start is not in the retained set.
         assert!(loop_track
             .iter()
@@ -764,7 +835,7 @@ mod tests {
             time_unix_s: Some(0),
             elapsed_s: None,
         }];
-        let err = apply_privacy_trim(&mut track, 300.0, 300.0, true).unwrap_err();
+        let err = apply_privacy_trim(&mut track, 300.0, 300.0).unwrap_err();
         assert!(
             matches!(err, GpxError::TrimExceedsTrack { .. }),
             "got {err:?}"
