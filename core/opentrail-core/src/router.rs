@@ -597,6 +597,13 @@ pub struct SnappedPoint {
 }
 
 /// A computed route over the trail graph.
+///
+/// Elevation accounting: per-leg and total gain/loss are `NaN` when they are
+/// **unknown** — that is, when the node elevations along a leg are missing
+/// (`ele_m = NaN`, as in Phase 1 `.otg` files that have not had a DEM fused
+/// in) and the traversed edge declares no gain/loss of its own. `NaN` is used
+/// rather than `0.0` so a genuinely unknown total is never confused with a
+/// verified-flat route; the value passes through flat FFI structs unchanged.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SnappedRoute {
     pub from: SnappedPoint,
@@ -608,13 +615,17 @@ pub struct SnappedRoute {
     /// Per-leg distance in meters; entry `i` covers
     /// `nodes[i] -> nodes[i + 1]`, so this has `nodes.len() - 1` entries.
     pub leg_distance_m: Vec<f64>,
-    /// Per-leg uphill gain in meters (parallel to [`SnappedRoute::leg_distance_m`]).
+    /// Per-leg uphill gain in meters (parallel to
+    /// [`SnappedRoute::leg_distance_m`]). `NaN` when unknown.
     pub leg_gain_m: Vec<f64>,
-    /// Per-leg downhill loss in meters (parallel to [`SnappedRoute::leg_distance_m`]).
+    /// Per-leg downhill loss in meters (parallel to
+    /// [`SnappedRoute::leg_distance_m`]). `NaN` when unknown.
     pub leg_loss_m: Vec<f64>,
     /// Total route length in meters (haversine over consecutive nodes).
     pub distance_m: f64,
+    /// Total uphill gain in meters; `NaN` when any leg's gain is unknown.
     pub gain_m: f64,
+    /// Total downhill loss in meters; `NaN` when any leg's loss is unknown.
     pub loss_m: f64,
     pub profile: RoutingProfile,
 }
@@ -685,8 +696,11 @@ impl PointDistance for SnapNode {
 pub struct FastPathsRouter {
     graph: TrailGraph,
     rtree: RTree<SnapNode>,
-    /// Maps (from, to) and (to, from) to the edge index, for gain/loss lookup.
-    edge_lookup: HashMap<(u32, u32), usize>,
+    /// Maps each ordered node pair `(from, to)` to the indices of every
+    /// graph edge that can be traversed `from -> to`: edges stored
+    /// `from -> to` (forward) and edges stored `to -> from` (reverse). Used
+    /// for gain/loss lookup along routed legs; see [`SnappedRoute`].
+    edge_lookup: HashMap<(u32, u32), Vec<usize>>,
     /// Connected-component label per node index (see
     /// [`TrailGraph::component_labels`]).
     component_of: Vec<u32>,
@@ -708,10 +722,15 @@ impl FastPathsRouter {
     /// snapping can avoid tiny disconnected trail fragments; see
     /// [`FastPathsRouter::snap_point`].
     pub fn new(graph: TrailGraph) -> FastPathsRouter {
-        let mut edge_lookup = HashMap::with_capacity(graph.edges().len() * 2);
+        let mut edge_lookup: HashMap<(u32, u32), Vec<usize>> =
+            HashMap::with_capacity(graph.edges().len() * 2);
         for (i, e) in graph.edges().iter().enumerate() {
-            edge_lookup.insert((e.from, e.to), i);
-            edge_lookup.insert((e.to, e.from), i);
+            // Both traversal directions of every edge are candidates for the
+            // ordered pair, so parallel edges stay distinguishable and the
+            // gain/loss lookup can pick the edge the hierarchy actually
+            // routes over.
+            edge_lookup.entry((e.from, e.to)).or_default().push(i);
+            edge_lookup.entry((e.to, e.from)).or_default().push(i);
         }
         let rtree = RTree::bulk_load(
             graph
@@ -793,6 +812,47 @@ impl FastPathsRouter {
             .entry(profile)
             .or_insert_with(|| self.prepare_fast_graph(profile));
         f(hierarchy)
+    }
+
+    /// Declared gain/loss (in the traversal direction `a -> b`) of the graph
+    /// edge the prepared hierarchy routes over between `a` and `b`, or
+    /// `None` when the used edge declares no elevation change (its gain and
+    /// loss are both zero, which is what Phase 1 `.otg` files carry when no
+    /// DEM has been fused).
+    ///
+    /// `prepare_fast_graph` deduplicates parallel edges to one input edge per
+    /// ordered pair, keeping the smallest [`profile_edge_weight`]; the same
+    /// selection (first edge with the strictly smallest weight, in graph
+    /// order) is repeated here so gain/loss come from the edge actually used.
+    /// Traversing an edge against its stored direction swaps gain and loss.
+    fn edge_gain_loss(&self, a: u32, b: u32, profile: RoutingProfile) -> Option<(f64, f64)> {
+        let candidates = self.edge_lookup.get(&(a, b))?;
+        let mut best: Option<(u32, usize)> = None;
+        for &idx in candidates {
+            let weight = profile_edge_weight(profile, &self.graph.edges()[idx]);
+            if best.is_none_or(|(best_weight, _)| weight < best_weight) {
+                best = Some((weight, idx));
+            }
+        }
+        let (_, idx) = best?;
+        let edge = &self.graph.edges()[idx];
+        let (gain, loss) = (
+            f64::from(edge.gain_m.max(0.0)),
+            f64::from(edge.loss_m.max(0.0)),
+        );
+        if gain == 0.0 && loss == 0.0 {
+            // The used edge declares no elevation change; with node
+            // elevations unknown too, the leg's elevation change is unknown
+            // rather than a verified flat 0/0.
+            return None;
+        }
+        if edge.from == a {
+            Some((gain, loss))
+        } else {
+            // The edge is stored `b -> a`; traversing it in reverse swaps
+            // uphill and downhill.
+            Some((loss, gain))
+        }
     }
 }
 
@@ -919,53 +979,23 @@ impl FastPathsRouter {
         let mut leg_gain_m: Vec<f64> = leg_distance_m.clone();
         let mut leg_loss_m: Vec<f64> = leg_distance_m.clone();
         let mut distance = 0.0;
-        let mut gain = 0.0;
-        let mut loss = 0.0;
-        let mut prev_ele = f64::from(nodes[path_nodes[0] as usize].ele_m);
-        let elevations_known = prev_ele.is_finite();
         for (i, &idx) in path_nodes.iter().enumerate() {
             let coord = nodes[idx as usize].coord();
             if i > 0 {
                 let leg = coords[i - 1].distance_m(coord);
                 distance += leg;
                 leg_distance_m.push(leg);
-                let ele = f64::from(nodes[idx as usize].ele_m);
-                let (leg_gain, leg_loss) = if elevations_known && ele.is_finite() {
-                    let delta = ele - prev_ele;
-                    if delta >= 0.0 {
-                        (delta, 0.0)
-                    } else {
-                        (0.0, -delta)
-                    }
-                } else {
-                    (0.0, 0.0)
-                };
-                gain += leg_gain;
-                loss += leg_loss;
+                let (leg_gain, leg_loss) =
+                    elevation_change_for_leg(self, path_nodes[i - 1], idx, profile);
                 leg_gain_m.push(leg_gain);
                 leg_loss_m.push(leg_loss);
-                prev_ele = ele;
             }
             coords.push(coord);
         }
-        // Prefer edge-declared gain/loss when node elevations are unknown.
-        if !elevations_known {
-            gain = 0.0;
-            loss = 0.0;
-            for (i, pair) in path_nodes.windows(2).enumerate() {
-                let (leg_gain, leg_loss) = match self.edge_lookup.get(&(pair[0], pair[1])) {
-                    Some(&ei) => {
-                        let e = self.graph.edges()[ei];
-                        (f64::from(e.gain_m.max(0.0)), f64::from(e.loss_m.max(0.0)))
-                    }
-                    None => (0.0, 0.0),
-                };
-                gain += leg_gain;
-                loss += leg_loss;
-                leg_gain_m[i] = leg_gain;
-                leg_loss_m[i] = leg_loss;
-            }
-        }
+        // f64 addition propagates NaN: a single unknown leg makes the total
+        // unknown, which is the intended fail-loud behavior.
+        let gain = leg_gain_m.iter().copied().sum::<f64>();
+        let loss = leg_loss_m.iter().copied().sum::<f64>();
         Ok(SnappedRoute {
             from: start,
             to: end,
@@ -1067,6 +1097,36 @@ impl FastPathsRouter {
                 })
             }
         }
+    }
+}
+
+/// Gain/loss in meters for the leg `a -> b` of a routed path.
+///
+/// Node elevations are used when both endpoints of the leg have a finite
+/// `ele_m`; otherwise the elevation-declared values of the edge the routing
+/// hierarchy used are taken (swapped when the edge is traversed against its
+/// stored direction). When neither source knows the elevation change, the
+/// leg is reported as unknown (`NaN`) instead of a fake 0/0.
+fn elevation_change_for_leg(
+    router: &FastPathsRouter,
+    a: u32,
+    b: u32,
+    profile: RoutingProfile,
+) -> (f64, f64) {
+    let nodes = router.graph.nodes();
+    let ele_a = f64::from(nodes[a as usize].ele_m);
+    let ele_b = f64::from(nodes[b as usize].ele_m);
+    if ele_a.is_finite() && ele_b.is_finite() {
+        let delta = ele_b - ele_a;
+        if delta >= 0.0 {
+            (delta, 0.0)
+        } else {
+            (0.0, -delta)
+        }
+    } else {
+        router
+            .edge_gain_loss(a, b, profile)
+            .unwrap_or((f64::NAN, f64::NAN))
     }
 }
 
@@ -1508,6 +1568,119 @@ mod tests {
             .expect("trivial route");
         assert_eq!(route.distance_m, 0.0);
         assert_eq!(route.nodes.len(), 1);
+    }
+
+    #[test]
+    fn reverse_traversal_swaps_declared_gain_and_loss() {
+        // Two parallel edges between the same node pair; the second is
+        // cheaper, so the hierarchy routes over it — gain/loss must come
+        // from that edge, and traversing it backwards swaps them.
+        let at = |lat: f64, lon: f64| TrailNode {
+            id: 0,
+            lat,
+            lon,
+            ele_m: f32::NAN,
+        };
+        // 1000 m apart in longitude at 60°N.
+        let nodes = vec![at(60.0, 0.0), at(60.0, 1000.0 / (111_320.0 * 0.5))];
+        let mk = |gain: f32, loss: f32| TrailEdge {
+            from: 0,
+            to: 1,
+            distance_m: 1000.0,
+            gain_m: gain,
+            loss_m: loss,
+            surface: Surface::Paved,
+            sac_scale: SacScale::T1Hiking,
+        };
+        // The last-inserted (and more expensive) edge declares 100 m of
+        // gain; the cheaper edge that is actually used declares 30 m of
+        // loss.
+        let edges = vec![mk(100.0, 0.0), mk(0.0, 30.0)];
+        let router = FastPathsRouter::new(TrailGraph::new(nodes, edges).expect("valid graph"));
+
+        let forward = router
+            .route_between(
+                Coord {
+                    lat: 60.0,
+                    lon: 0.0,
+                },
+                router_node1_coord(&router),
+                RoutingProfile::Hiking,
+            )
+            .expect("forward route");
+        assert_eq!(forward.leg_gain_m[0], 0.0, "gain from the used edge");
+        assert_eq!(forward.leg_loss_m[0], 30.0, "loss from the used edge");
+
+        let reverse = router
+            .route_between(
+                router_node1_coord(&router),
+                Coord {
+                    lat: 60.0,
+                    lon: 0.0,
+                },
+                RoutingProfile::Hiking,
+            )
+            .expect("reverse route");
+        assert_eq!(
+            reverse.leg_gain_m[0], 30.0,
+            "reverse gain is the edge's loss"
+        );
+        assert_eq!(
+            reverse.leg_loss_m[0], 0.0,
+            "reverse loss is the edge's gain"
+        );
+    }
+
+    fn router_node1_coord(router: &FastPathsRouter) -> Coord {
+        router.graph.nodes()[1].coord()
+    }
+
+    #[test]
+    fn unknown_elevation_is_nan_not_zero() {
+        // junction_graph carries ele_m = NaN and edge gain/loss of 0 —
+        // exactly a Phase 1 `.otg`. Gain/loss must come back NaN so the app
+        // can show "unknown" instead of a fake flat 0/0.
+        let router = FastPathsRouter::new(junction_graph());
+        let route = router
+            .route_between(
+                coord(-0.004, 45.0),
+                coord(0.004, 45.0),
+                RoutingProfile::Hiking,
+            )
+            .expect("route");
+        assert!(route.gain_m.is_nan(), "total gain must be unknown");
+        assert!(route.loss_m.is_nan(), "total loss must be unknown");
+        assert!(route.leg_gain_m.iter().all(|g| g.is_nan()));
+        assert!(route.leg_loss_m.iter().all(|l| l.is_nan()));
+        // Distances are still real.
+        assert!(route.distance_m > 100.0);
+    }
+
+    #[test]
+    fn known_elevation_still_reports_real_gain_and_loss() {
+        let graph = junction_graph();
+        // Give the nodes a rising elevation profile.
+        let nodes: Vec<TrailNode> = graph
+            .nodes()
+            .iter()
+            .enumerate()
+            .map(|(i, n)| TrailNode {
+                ele_m: i as f32 * 10.0,
+                ..*n
+            })
+            .collect();
+        let edges: Vec<TrailEdge> = graph.edges().to_vec();
+        let graph = TrailGraph::new(nodes, edges).expect("valid graph");
+        let router = FastPathsRouter::new(graph);
+        let route = router
+            .route_between(
+                coord(-0.004, 45.0),
+                coord(0.004, 45.0),
+                RoutingProfile::Hiking,
+            )
+            .expect("route");
+        assert!(route.gain_m.is_finite() && route.gain_m > 0.0);
+        assert!(route.loss_m.is_finite());
     }
 
     /// At 60°N one degree of longitude spans ~55.7 km while one degree of
