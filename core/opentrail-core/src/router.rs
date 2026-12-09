@@ -476,6 +476,16 @@ impl TrailGraph {
         if node_count == 0 {
             return Err(RouterError::CorruptOtg("zero nodes".into()));
         }
+        // A node record is 24 bytes (u32 id, f64 lat, f64 lon, f32 ele_m).
+        // Refuse counts whose records cannot possibly fit in the remaining
+        // bytes before allocating, so a corrupt count cannot request an
+        // enormous (aborting) allocation.
+        let remaining = bytes.len() - cur.position() as usize;
+        if u64::from(node_count as u32) * NODE_RECORD_SIZE > remaining as u64 {
+            return Err(RouterError::CorruptOtg(
+                "node count exceeds the bytes available".into(),
+            ));
+        }
         let mut nodes = Vec::with_capacity(node_count);
         for i in 0..node_count {
             let id = read_u32(&mut cur)?;
@@ -495,6 +505,14 @@ impl TrailGraph {
             });
         }
         let edge_count = read_u32(&mut cur)? as usize;
+        // An edge record is 24 bytes (u32 from, u32 to, 3 x f32, u8 surface,
+        // u8 sac_scale, 2 padding). Same pre-allocation check as for nodes.
+        let remaining = bytes.len() - cur.position() as usize;
+        if u64::from(edge_count as u32) * EDGE_RECORD_SIZE > remaining as u64 {
+            return Err(RouterError::CorruptOtg(
+                "edge count exceeds the bytes available".into(),
+            ));
+        }
         let mut edges = Vec::with_capacity(edge_count);
         for _ in 0..edge_count {
             let from = read_u32(&mut cur)?;
@@ -551,6 +569,11 @@ fn read_f64(cur: &mut std::io::Cursor<&[u8]>) -> Result<f64, RouterError> {
 pub const OTG_MAGIC: &[u8; 4] = b"OTG1";
 /// Current `.otg` format version.
 pub const OTG_VERSION: u32 = 1;
+
+/// Size of one node record in the `.otg` binary layout.
+const NODE_RECORD_SIZE: u64 = 24;
+/// Size of one edge record in the `.otg` binary layout.
+const EDGE_RECORD_SIZE: u64 = 24;
 
 /// A coordinate snapped onto the trail graph.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1326,6 +1349,38 @@ mod tests {
         let bbox = FastPathsRouter::new(graph).bounds();
         assert!(bbox.contains(coord(0.0, 45.0)));
         assert!(!bbox.contains(coord(1.0, 45.0)));
+    }
+
+    #[test]
+    fn rejects_impossible_counts_before_allocating() {
+        // Header for one node, then edge_count = u32::MAX with no edge
+        // records: must be rejected on the remaining-bytes check instead of
+        // attempting a ~100 GB allocation.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(OTG_MAGIC);
+        bytes.extend_from_slice(&OTG_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // node_count = 1
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // node id
+        bytes.extend_from_slice(&45.0f64.to_le_bytes());
+        bytes.extend_from_slice(&0.0f64.to_le_bytes());
+        bytes.extend_from_slice(&0.0f32.to_le_bytes());
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // edge_count
+        let err = TrailGraph::deserialize_otg(&bytes).unwrap_err();
+        assert!(
+            matches!(err, RouterError::CorruptOtg(ref m) if m.contains("edge count")),
+            "got {err:?}"
+        );
+
+        // node_count = u32::MAX with no node records at all.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(OTG_MAGIC);
+        bytes.extend_from_slice(&OTG_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // node_count
+        let err = TrailGraph::deserialize_otg(&bytes).unwrap_err();
+        assert!(
+            matches!(err, RouterError::CorruptOtg(ref m) if m.contains("node count")),
+            "got {err:?}"
+        );
     }
 
     #[test]
