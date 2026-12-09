@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:maplibre_gl/maplibre_gl.dart';
@@ -148,9 +149,16 @@ class _MapScreenState extends State<MapScreen> {
     if (packContext == null) return;
     final state = await readPackBadgeState(packContext.packStore);
     if (!mounted) return;
+    // The overlay style is only offered when the public-lands pack itself is
+    // installed, never because some other pack exists.
+    final packs = await packContext.packStore.installedPacks();
+    final landsInstalled = packs.any((p) =>
+        p.kind == 'pmtiles' &&
+        p.path.split(Platform.pathSeparator).last.startsWith('lands'));
+    if (!mounted) return;
     setState(() {
       _badgeState = state;
-      _landsPackInstalled = state.installedCount > 0;
+      _landsPackInstalled = landsInstalled;
     });
   }
 
