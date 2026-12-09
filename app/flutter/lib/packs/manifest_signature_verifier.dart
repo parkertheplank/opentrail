@@ -7,12 +7,21 @@
 /// first place; every mirror serves the same manifest bytes, and only this
 /// signature binds them to OpenTrail's release key.
 ///
+/// **The release verifying key is pinned in the Rust core.** It is compiled
+/// into `opentrail-core` at build time and this interface neither accepts
+/// nor exposes a public key: [SignedPackManifest] carries only the
+/// signature, and any `public_key` field in a fetched document is ignored
+/// by the Dart side. A manifest can therefore never choose the key its own
+/// signature is verified against.
+///
 /// The Dart FFI binding to `opentrail-core` lands in a later round (it needs
 /// the Android NDK to build the native library). Until a real verifier is
 /// injected, the download flow **refuses to start** rather than skipping
 /// verification: a placeholder that silently returned "verified" would let
 /// an attacker swap a malicious manifest.
 library;
+
+import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import 'pack_manifest.dart';
 
@@ -51,14 +60,18 @@ abstract interface class ManifestSignatureVerifier {
   Future<ManifestSignatureResult> verify(SignedPackManifest signed);
 }
 
-/// A verifier that always verifies successfully.
+/// A verifier that accepts or rejects every manifest.
 ///
 /// **For tests only.** Never inject this outside a test: the download flow
 /// treats an injected verifier as the gatekeeper for pack authenticity.
+/// It rejects by default, so constructing one without `acceptAll: true`
+/// cannot accidentally turn verification off.
+@visibleForTesting
 class ManifestSignatureVerifierForTests implements ManifestSignatureVerifier {
-  ManifestSignatureVerifierForTests({this.acceptAll = true});
+  ManifestSignatureVerifierForTests({this.acceptAll = false});
 
-  /// When false, verification always fails (used to test rejection paths).
+  /// When true, verification always succeeds; otherwise it always fails
+  /// (used to test rejection paths).
   final bool acceptAll;
 
   @override

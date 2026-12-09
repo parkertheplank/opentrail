@@ -54,12 +54,20 @@ class PackEntry {
   final List<String> mirrors;
 
   factory PackEntry.fromJson(Map<String, Object?> json) {
+    final sizeBytes = (json['size_bytes'] as num).toInt();
+    if (sizeBytes <= 0) {
+      // `size_bytes = 0` would disable the streaming size cap and let a
+      // mirror stream unbounded data to disk; reject it outright.
+      throw FormatException(
+          'pack entry "${json['id']}" declares no positive size_bytes '
+          '($sizeBytes)');
+    }
     return PackEntry(
       id: json['id'] as String,
       region: json['region'] as String,
       kind: json['kind'] as String,
       filename: json['filename'] as String,
-      sizeBytes: (json['size_bytes'] as num).toInt(),
+      sizeBytes: sizeBytes,
       sha256: json['sha256'] as String,
       builtAt: json['built_at'] as String,
       mirrors: [
@@ -99,6 +107,13 @@ class PackManifest {
   final List<String> mirrors;
 
   factory PackManifest.fromJson(Map<String, Object?> json) {
+    final version = (json['format_version'] as num?)?.toInt();
+    if (version != kManifestFormatVersion) {
+      // An unknown format version means field semantics may differ from
+      // what this app was built against; refuse the whole document.
+      throw FormatException('unsupported manifest format_version: $version '
+          '(this app supports $kManifestFormatVersion)');
+    }
     return PackManifest(
       formatVersion: (json['format_version'] as num).toInt(),
       region: json['region'] as String,
@@ -126,20 +141,24 @@ class PackManifest {
   }
 }
 
-/// A manifest together with its Ed25519 signature and public key (hex)
-/// (`SignedPackManifest` in Rust). Parsing only — verification is performed
-/// by [ManifestSignatureVerifier] in the Rust core.
+/// A manifest together with its Ed25519 signature (`SignedPackManifest` in
+/// Rust). Parsing only — verification is performed by
+/// [ManifestSignatureVerifier] in the Rust core.
+///
+/// **The verifying key is never taken from the document.** OpenTrail's
+/// release verifying key is pinned inside the Rust core
+/// (`opentrail-core`), which compiled it in at build time. A manifest (or
+/// any other network document) that carries a `public_key` field must not
+/// be able to pick the key its own signature is checked against, so this
+/// class deliberately does not expose one; any `public_key` present in the
+/// fetched JSON is ignored.
 class SignedPackManifest {
   const SignedPackManifest({
     required this.manifest,
-    required this.publicKey,
     required this.signature,
   });
 
   final PackManifest manifest;
-
-  /// Verifying key, 32 bytes hex.
-  final String publicKey;
 
   /// Ed25519 signature over the canonical manifest payload, 64 bytes hex.
   final String signature;
@@ -148,7 +167,6 @@ class SignedPackManifest {
     return SignedPackManifest(
       manifest:
           PackManifest.fromJson(json['manifest']! as Map<String, Object?>),
-      publicKey: json['public_key'] as String,
       signature: json['signature'] as String,
     );
   }

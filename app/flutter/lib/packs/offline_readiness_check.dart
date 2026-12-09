@@ -122,11 +122,18 @@ class OfflineReadinessCheck {
               : '${capability.label} — not installed for $region',
         ));
       } else {
+        // The install record alone is not proof: the file itself must
+        // still exist and match the SHA-256 recorded from the signed
+        // manifest at install time (cached per size+mtime by the store).
+        final ready = await packStore.isPackReady(match.id);
         lines.add(ReadinessLine(
           capability: capability,
-          present: true,
-          message:
-              '${capability.label} — installed (${match.id}, built ${match.builtAt})',
+          present: ready,
+          message: ready
+              ? '${capability.label} — installed (${match.id}, built ${match.builtAt})'
+              : '${capability.label} — installed record found (${match.id}) '
+                  'but the pack file is missing or does not match its '
+                  'recorded checksum; re-download the pack',
         ));
       }
     }

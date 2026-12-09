@@ -17,8 +17,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 
 /// Channel name shared with the iOS runner.
-const MethodChannel _backupChannel =
-    MethodChannel('dev.opentrail.app/backup');
+const MethodChannel _backupChannel = MethodChannel('dev.opentrail.app/backup');
 
 /// Marks [path] (a file or directory the app created under its documents
 /// directory) as excluded from iCloud backup. Best-effort: failures are
