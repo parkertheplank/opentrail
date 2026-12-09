@@ -192,11 +192,34 @@ fn cmd_build_otg(input: &Path, output: &Path, prune_islands: Option<usize>) -> E
         graph.edge_count(),
         format_bbox(graph_bounds(&graph))
     );
-    if let Err(e) = fs::write(output, graph.serialize_otg()) {
+    if let Err(e) = write_file_atomically(output, &graph.serialize_otg()) {
         return fail(e);
     }
     println!("wrote {}", output.display());
     ExitCode::SUCCESS
+}
+
+/// Writes `bytes` to `output` via a temp file in the output directory,
+/// renamed into place on success (mirroring the catalog and DEM writers).
+fn write_file_atomically(output: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let out_dir = output.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(out_dir)?;
+    let tmp = out_dir.join(format!(
+        ".{}.tmp-{}",
+        output
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("output"),
+        std::process::id()
+    ));
+    let result = fs::write(&tmp, bytes);
+    match result {
+        Ok(()) => fs::rename(&tmp, output),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
 }
 
 fn cmd_build_catalog(input: &Path, output: &Path, min_distance_m: f64) -> ExitCode {
