@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:maplibre_gl/maplibre_gl.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -16,24 +17,46 @@ import '../packs/app_pack_context.dart';
 import '../packs/pack_store.dart';
 import '../main.dart' show OfflineFirstBanner;
 
+/// The style URL for the topo vector basemap (demo tiles until our own
+/// vector base pack style rendering lands).
+const String kTopoStyleUrl = 'https://demotiles.maplibre.org/style.json';
+
+/// Source id for the installed public-lands PMTiles pack.
+const String kPublicLandsSourceId = 'public-lands-source';
+
+/// Source layer name inside the lands PMTiles archive (pipeline contract:
+/// tippecanoe --layer=public-lands).
+const String kPublicLandsSourceLayer = 'public-lands';
+
+/// Outline layer id drawn on top of the [kPublicLandsLayerId] fill.
+const String kPublicLandsOutlineLayerId = 'public-lands-outline';
+
 /// Basemap style options for the style switcher.
 ///
 /// Topo Vector uses the MapLibre demo style until our own PMTiles style
-/// rendering lands. The public-lands overlay is gated on its pack being
-/// installed (the chip stays disabled otherwise — the app never offers a
-/// map it cannot honestly render or inspect).
+/// rendering lands. The public-lands overlay keeps the same basemap but
+/// adds a local PMTiles source for the installed `lands*.pmtiles` pack plus
+/// a `public-lands` fill layer and an outline layer, so tap-to-inspect can
+/// find rendered features. The chip is enabled only while the pack is
+/// installed, and the overlay itself is only usable once the layers are
+/// actually in the loaded style ([_MapScreenState._landsLayerReady]).
 class MapStyleOption {
   const MapStyleOption({
     required this.label,
     required this.styleUrl,
     this.enabled = true,
+    this.isLandsOverlay = false,
   });
 
   final String label;
-  final String? styleUrl;
+  final String styleUrl;
 
   /// Whether the option is selectable right now (pack installed).
   final bool enabled;
+
+  /// True when selecting this option means adding the public-lands overlay
+  /// layers to the loaded style.
+  final bool isLandsOverlay;
 }
 
 /// Offline pack badge state, derived from the real [PackStore].
@@ -114,6 +137,15 @@ class _MapScreenState extends State<MapScreen> {
   AppPackContext? _packContext;
   PackBadgeState _badgeState = PackBadgeState.loading;
   bool _landsPackInstalled = false;
+
+  /// Absolute path of the installed `lands*.pmtiles` file, when present.
+  String? _landsPmtilesPath;
+
+  /// True only after the `public-lands` source and its fill and outline
+  /// layers were added to the actually loaded style. The overlay chip and
+  /// the tap-to-inspect query are both gated on this, so a failed style
+  /// load is reported honestly instead of silently dropping taps.
+  bool _landsLayerReady = false;
   MapLibreMapController? _mapController;
   List<Line> _activeRouteLines = const [];
   bool _catalogOpen = false;
@@ -129,13 +161,16 @@ class _MapScreenState extends State<MapScreen> {
   List<MapStyleOption> get _styleOptions => [
         const MapStyleOption(
           label: 'Topo Vector',
-          styleUrl: 'https://demotiles.maplibre.org/style.json',
+          styleUrl: kTopoStyleUrl,
         ),
-        const MapStyleOption(
+        MapStyleOption(
           label: 'Public Lands Overlay',
-          styleUrl: 'https://demotiles.maplibre.org/style.json',
-          enabled: false,
-        ).withEnabled(_landsPackInstalled),
+          // The overlay keeps the topo basemap and adds the PMTiles source
+          // plus its layers once the style has loaded.
+          styleUrl: kTopoStyleUrl,
+          isLandsOverlay: true,
+          enabled: _landsPackInstalled,
+        ),
       ];
 
   @override
@@ -165,13 +200,19 @@ class _MapScreenState extends State<MapScreen> {
     // The overlay style is only offered when the public-lands pack itself is
     // installed, never because some other pack exists.
     final packs = await packContext.packStore.installedPacks();
-    final landsInstalled = packs.any((p) =>
-        p.kind == 'pmtiles' &&
-        p.path.split(Platform.pathSeparator).last.startsWith('lands'));
+    String? landsPath;
+    for (final pack in packs) {
+      final filename = pack.path.split(Platform.pathSeparator).last;
+      if (pack.kind == 'pmtiles' && filename.startsWith('lands')) {
+        landsPath = pack.path;
+        break;
+      }
+    }
     if (!mounted) return;
     setState(() {
       _badgeState = state;
-      _landsPackInstalled = landsInstalled;
+      _landsPackInstalled = landsPath != null;
+      _landsPmtilesPath = landsPath;
     });
   }
 
@@ -189,13 +230,56 @@ class _MapScreenState extends State<MapScreen> {
     setState(() => _styleIndex = index);
   }
 
+  /// Adds the public-lands PMTiles source and its fill and outline layers
+  /// to the actually loaded style. Called from [MapLibreMap]'s
+  /// on-style-loaded callback whenever the style (re)loads; a failure to
+  /// add them leaves [_landsLayerReady] false, which the tap handler
+  /// reports honestly instead of dropping the outcome.
+  Future<void> _installLandsOverlay(MapLibreMapController controller) async {
+    final option = _styleOptions[_styleIndex];
+    final path = _landsPmtilesPath;
+    if (!option.isLandsOverlay || path == null) return;
+    try {
+      await controller.addSource(
+        kPublicLandsSourceId,
+        VectorSourceProperties(url: 'pmtiles://file://$path'),
+      );
+      await controller.addLayer(
+        kPublicLandsSourceId,
+        kPublicLandsLayerId,
+        const FillLayerProperties(
+          fillColor: '#4d7c4f',
+          fillOpacity: 0.35,
+        ),
+        sourceLayer: kPublicLandsSourceLayer,
+      );
+      await controller.addLayer(
+        kPublicLandsSourceId,
+        kPublicLandsOutlineLayerId,
+        const LineLayerProperties(
+          lineColor: '#2E6B34',
+          lineWidth: 1.5,
+        ),
+        sourceLayer: kPublicLandsSourceLayer,
+      );
+      if (!mounted) return;
+      setState(() => _landsLayerReady = true);
+    } on PlatformException {
+      if (!mounted) return;
+      setState(() => _landsLayerReady = false);
+    }
+  }
+
   void _onMapCreated(MapLibreMapController controller) {
     _mapController = controller;
   }
 
-  /// Map tap: inspect public land under the point (§3.4). If no land
-  /// feature is under the tap, nothing noisy happens — the sheet only
-  /// appears when there is something to say.
+  /// Map tap: inspect public land under the point (§3.4).
+  ///
+  /// When the `public-lands` layer is not in the loaded style, the sheet
+  /// says so plainly ("pack not installed") instead of silently dropping
+  /// the outcome; when no land feature is under the tap, nothing noisy
+  /// happens.
   Future<void> _onMapTap(LatLng point) async {
     final packContext = _packContext;
     if (packContext == null) return;
@@ -203,7 +287,7 @@ class _MapScreenState extends State<MapScreen> {
         ? null
         : MapLibrePublicLandsFeatureQuery(
             controller: _mapController!,
-            isLayerLoaded: () => _landsPackInstalled,
+            isLayerLoaded: () => _landsLayerReady,
           );
     if (query == null) return;
     final inspector = PublicLandsInspector(
@@ -214,8 +298,10 @@ class _MapScreenState extends State<MapScreen> {
       lat: point.latitude,
       lon: point.longitude,
     );
-    if (!mounted || !outcome.wasPublicLand) return;
-    await LandRegulationsSheet.show(context, outcome: outcome);
+    if (!mounted) return;
+    if (outcome.wasPublicLand || outcome.kind == 'layer_missing') {
+      await LandRegulationsSheet.show(context, outcome: outcome);
+    }
   }
 
   /// Opens the trail catalog sheet for the visible map area.
@@ -301,10 +387,14 @@ class _MapScreenState extends State<MapScreen> {
       body: Stack(
         children: [
           MapLibreMap(
-            styleString: options[_styleIndex].styleUrl!,
+            styleString: options[_styleIndex].styleUrl,
             initialCameraPosition: _kInitialCamera,
             myLocationEnabled: false,
             onMapCreated: _onMapCreated,
+            onStyleLoadedCallback: () {
+              final controller = _mapController;
+              if (controller != null) _installLandsOverlay(controller);
+            },
             onMapClick: (point, latLng) => _onMapTap(latLng),
           ),
           SafeArea(
@@ -388,14 +478,6 @@ class _MapScreenState extends State<MapScreen> {
       ),
     );
   }
-}
-
-extension on MapStyleOption {
-  MapStyleOption withEnabled(bool enabled) => MapStyleOption(
-        label: label,
-        styleUrl: styleUrl,
-        enabled: enabled,
-      );
 }
 
 /// Offline pack badge reflecting the real [PackStore] state.
