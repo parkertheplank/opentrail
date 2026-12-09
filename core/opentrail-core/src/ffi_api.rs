@@ -20,13 +20,14 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use crate as core;
 use crate::{
     dem::{compute_elevation_profile, TileDem},
     geo_io::{apply_privacy_trim, parse_and_sanitize_gpx},
-    manifest::{verify_manifest, verify_sha256, PackManifest, SignedPackManifest},
+    manifest::{
+        validate_manifest, verify_sha256, verify_with_release_key, PackManifest, SignedPackManifest,
+    },
     router::{Coord, FastPathsRouter, RoutingProfile, TrailGraph, TrailRouter},
 };
 
@@ -44,8 +45,8 @@ pub enum FfiError {
     InvalidInput(String),
     #[error("core error: {0}")]
     Core(String),
-    #[error("internal lock poisoned")]
-    LockPoisoned,
+    #[error("too many live resources (limit {0}); release a handle before loading more")]
+    TooManyResources(usize),
 }
 
 /// A loaded resource referenced by handle: a routing graph or a DEM tile.
@@ -60,13 +61,27 @@ enum Resource {
 static RESOURCES: OnceLock<Mutex<HashMap<u32, Resource>>> = OnceLock::new();
 static NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
 
+/// Maximum number of simultaneously live resource handles. Prevents an
+/// integration bug that loads a graph per call from exhausting memory.
+const MAX_RESOURCES: usize = 128;
+
 fn resources() -> &'static Mutex<HashMap<u32, Resource>> {
     RESOURCES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Locks the registry, recovering from a poisoned lock: a panic in one call
+/// leaves the map structurally intact, so later calls must keep working
+/// instead of failing forever.
+fn lock_registry() -> MutexGuard<'static, HashMap<u32, Resource>> {
+    resources().lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn alloc_handle(resource: Resource) -> Result<u32, FfiError> {
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-    let mut map = resources().lock().map_err(|_| FfiError::LockPoisoned)?;
+    let mut map = lock_registry();
+    if map.len() >= MAX_RESOURCES {
+        return Err(FfiError::TooManyResources(MAX_RESOURCES));
+    }
     map.insert(handle, resource);
     Ok(handle)
 }
@@ -82,7 +97,7 @@ fn with_graph<T>(
     f: impl FnOnce(&FastPathsRouter) -> Result<T, FfiError>,
 ) -> Result<T, FfiError> {
     let router: Arc<FastPathsRouter> = {
-        let map = resources().lock().map_err(|_| FfiError::LockPoisoned)?;
+        let map = lock_registry();
         match map.get(&handle) {
             Some(Resource::Graph(g)) => Arc::clone(g),
             Some(Resource::Dem(_)) => return Err(FfiError::NotAGraph(handle)),
@@ -99,7 +114,7 @@ fn with_dem<T>(
     handle: u32,
     f: impl FnOnce(&TileDem) -> Result<T, FfiError>,
 ) -> Result<T, FfiError> {
-    let map = resources().lock().map_err(|_| FfiError::LockPoisoned)?;
+    let map = lock_registry();
     let dem = match map.get(&handle) {
         Some(Resource::Dem(d)) => d,
         Some(Resource::Graph(_)) => return Err(FfiError::NotADem(handle)),
@@ -113,8 +128,8 @@ fn with_dem<T>(
 pub struct GraphInfo {
     /// Handle to pass to the other graph functions.
     pub handle: u32,
-    pub node_count: usize,
-    pub edge_count: usize,
+    pub node_count: u32,
+    pub edge_count: u32,
     pub min_lat: f64,
     pub min_lon: f64,
     pub max_lat: f64,
@@ -123,11 +138,18 @@ pub struct GraphInfo {
 
 /// Parses `.otg` bytes into a routing graph and registers it under a fresh
 /// handle.
+///
+/// Note for bindings: `bytes` is handed over as an owned vector because the
+/// FFI layer works in owned plain types; the binding should pass the pack
+/// bytes straight through without copying (flutter_rust_bridge can expose
+/// `Vec<u8>` zero-copy from the Dart side when constructed from the file
+/// read), and this function must not be given a freshly copied slice of a
+/// larger buffer when avoidable — graphs can be tens of megabytes.
 pub fn load_graph_from_otg_bytes(bytes: Vec<u8>) -> Result<GraphInfo, FfiError> {
     let graph = TrailGraph::deserialize_otg(&bytes).map_err(|e| FfiError::Core(e.to_string()))?;
     let info = GraphInfo {
-        node_count: graph.node_count(),
-        edge_count: graph.edge_count(),
+        node_count: graph.node_count() as u32,
+        edge_count: graph.edge_count() as u32,
         min_lat: graph.bbox().min_lat,
         min_lon: graph.bbox().min_lon,
         max_lat: graph.bbox().max_lat,
@@ -164,10 +186,7 @@ pub fn load_dem(
 
 /// Frees a previously loaded resource. Returns whether the handle existed.
 pub fn release_resource(handle: u32) -> bool {
-    match resources().lock() {
-        Ok(mut map) => map.remove(&handle).is_some(),
-        Err(_) => false,
-    }
+    lock_registry().remove(&handle).is_some()
 }
 
 /// A snapped position on the trail graph.
@@ -206,7 +225,11 @@ pub fn snap_to_trail(
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RouteLeg {
     pub distance_m: f64,
+    /// Uphill gain in meters; `NaN` when unknown (no DEM-fused elevation
+    /// and no edge-declared gain for this leg). Never report `NaN` to the
+    /// user as "0 m of climbing" — display it as unknown.
     pub gain_m: f64,
+    /// Downhill loss in meters; `NaN` when unknown.
     pub loss_m: f64,
 }
 
@@ -432,25 +455,36 @@ fn failed(reason: impl Into<String>) -> VerifyOutcome {
     }
 }
 
-/// Verifies an Ed25519-signed pack manifest.
+/// Verifies an Ed25519-signed pack manifest against the **compiled-in
+/// release public key**.
 ///
 /// `manifest_json` is the canonical manifest JSON the pipeline produced;
-/// `public_key_hex` is the 32-byte verifying key, `signature_hex` the
-/// 64-byte signature. Authenticity of the manifest only — each downloaded
-/// pack must still pass [`verify_sha256_digest`].
+/// `signature_hex` is the 64-byte signature. The verifying key is *not* a
+/// caller argument on purpose: letting callers pass a key would let a
+/// manifest signed by an attacker verify together with the attacker's own
+/// key. Authenticity of the manifest only — each downloaded pack must still
+/// pass [`verify_sha256_digest`].
+///
+/// Fails closed: when no release key is compiled in
+/// ([`crate::manifest::RELEASE_PUBLIC_KEY_HEX`] is unset, as in development
+/// builds), verification always reports failure with a clear reason.
 pub fn verify_signed_manifest(
     manifest_json: String,
-    public_key_hex: String,
     signature_hex: String,
 ) -> Result<VerifyOutcome, FfiError> {
     let manifest: PackManifest = serde_json::from_str(&manifest_json)
         .map_err(|e| FfiError::InvalidInput(format!("manifest JSON: {e}")))?;
+    if let Err(e) = validate_manifest(&manifest) {
+        return Ok(failed(e.to_string()));
+    }
     let signed = SignedPackManifest {
         manifest,
-        public_key: public_key_hex,
+        // The verifying key comes from the compiled-in release key, never
+        // from the caller; this field is not part of the verification input.
+        public_key: String::new(),
         signature: signature_hex,
     };
-    match verify_signed(&signed) {
+    match verify_with_release_key(&signed) {
         Ok(()) => Ok(VerifyOutcome {
             ok: true,
             reason: String::new(),
@@ -459,12 +493,11 @@ pub fn verify_signed_manifest(
     }
 }
 
-fn verify_signed(signed: &SignedPackManifest) -> Result<(), core::manifest::ManifestError> {
-    let verifying_key = core::manifest::verifying_key_from_hex(&signed.public_key)?;
-    verify_manifest(signed, &verifying_key)
-}
-
 /// Verifies downloaded pack bytes against the expected SHA-256 hex digest.
+///
+/// Note for bindings: `bytes` is handed over as an owned vector because the
+/// FFI layer works in owned plain types; the binding should pass the
+/// downloaded bytes straight through without an extra copy.
 pub fn verify_sha256_digest(
     bytes: Vec<u8>,
     expected_hex: String,
@@ -483,6 +516,10 @@ mod tests {
     use super::*;
     use crate::manifest::{generate_signing_key, sign_manifest, PackEntry};
     use crate::router::Surface;
+
+    /// Serializes tests that pin the release-key seam (they mutate shared
+    /// static state, so they must not run concurrently).
+    static RELEASE_KEY_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     /// Trail A (E-W):  0 -- 1 -- 2 -- 3 -- 4 with a junction arm 2 -- 5.
     fn sample_otg_bytes() -> Vec<u8> {
@@ -666,34 +703,183 @@ mod tests {
 
     #[test]
     fn verify_signed_manifest_round_trip_and_tamper() {
+        let _guard = RELEASE_KEY_TEST_LOCK.lock().unwrap();
         let signing_key = generate_signing_key().expect("key");
         let signed = sign_manifest(sample_manifest(), &signing_key).expect("sign");
         let manifest_json = serde_json::to_string(&signed.manifest).expect("serialize manifest");
+        crate::manifest::set_release_key_for_test(Some(signed.public_key.clone()));
 
-        let good = verify_signed_manifest(
-            manifest_json.clone(),
-            signed.public_key.clone(),
-            signed.signature.clone(),
-        )
-        .expect("no hard error");
+        // A manifest signed with the pinned (release) key verifies.
+        let good = verify_signed_manifest(manifest_json.clone(), signed.signature.clone())
+            .expect("no hard error");
         assert!(good.ok, "verification must pass: {}", good.reason);
 
         // A tampered manifest fails with a reason, not a panic.
         let tampered = manifest_json.replace("dc-test", "dc-evil");
-        let bad = verify_signed_manifest(
-            tampered,
-            signed.public_key.clone(),
-            signed.signature.clone(),
-        )
-        .expect("no hard error");
+        let bad =
+            verify_signed_manifest(tampered, signed.signature.clone()).expect("no hard error");
         assert!(!bad.ok);
         assert!(!bad.reason.is_empty());
 
-        // A garbage key also reports failure cleanly.
-        let bad_key =
-            verify_signed_manifest(manifest_json, "zz".repeat(32), signed.signature.clone())
-                .expect("no hard error");
-        assert!(!bad_key.ok);
+        // A manifest signed with a *different* key is rejected: the caller
+        // cannot supply their own key anymore.
+        let other_key = generate_signing_key().expect("key");
+        let forged = sign_manifest(sample_manifest(), &other_key).expect("sign");
+        let forged_outcome = verify_signed_manifest(
+            serde_json::to_string(&forged.manifest).expect("json"),
+            forged.signature,
+        )
+        .expect("no hard error");
+        assert!(!forged_outcome.ok, "{}", forged_outcome.reason);
+
+        // Garbage signature hex fails cleanly.
+        let garbage =
+            verify_signed_manifest(manifest_json, "zz".repeat(64)).expect("no hard error");
+        assert!(!garbage.ok);
+    }
+
+    #[test]
+    fn verify_signed_manifest_fails_closed_without_release_key() {
+        let _guard = RELEASE_KEY_TEST_LOCK.lock().unwrap();
+        let signing_key = generate_signing_key().expect("key");
+        let signed = sign_manifest(sample_manifest(), &signing_key).expect("sign");
+        let manifest_json = serde_json::to_string(&signed.manifest).expect("serialize manifest");
+
+        // No release key configured (development build): even a correctly
+        // signed manifest must fail, with a clear reason.
+        crate::manifest::set_release_key_for_test(None);
+        let outcome =
+            verify_signed_manifest(manifest_json, signed.signature.clone()).expect("no hard error");
+        assert!(!outcome.ok, "must fail closed");
+        assert!(
+            outcome.reason.contains("release public key"),
+            "reason must explain the missing release key: {}",
+            outcome.reason
+        );
+    }
+
+    #[test]
+    fn verify_signed_manifest_rejects_semantically_invalid_manifests() {
+        let _guard = RELEASE_KEY_TEST_LOCK.lock().unwrap();
+        let signing_key = generate_signing_key().expect("key");
+        crate::manifest::set_release_key_for_test(Some(hex::encode(
+            signing_key.verifying_key().to_bytes(),
+        )));
+
+        // Unknown format version.
+        let mut manifest = sample_manifest();
+        manifest.format_version = 999;
+        let outcome = verify_signed_manifest(
+            serde_json::to_string(&manifest).expect("json"),
+            String::new(),
+        )
+        .expect("no hard error");
+        assert!(!outcome.ok, "format_version 999 must be rejected");
+
+        // Non-hex digest.
+        let mut manifest = sample_manifest();
+        manifest.entries[0].sha256 = "zz".to_string();
+        let outcome = verify_signed_manifest(
+            serde_json::to_string(&manifest).expect("json"),
+            String::new(),
+        )
+        .expect("no hard error");
+        assert!(!outcome.ok, "sha256 'zz' must be rejected");
+
+        // Uppercase digest is rejected (spec requires lowercase).
+        let mut manifest = sample_manifest();
+        manifest.entries[0].sha256 = "AB".repeat(32);
+        let outcome = verify_signed_manifest(
+            serde_json::to_string(&manifest).expect("json"),
+            String::new(),
+        )
+        .expect("no hard error");
+        assert!(!outcome.ok, "uppercase sha256 must be rejected");
+
+        // Zero size.
+        let mut manifest = sample_manifest();
+        manifest.entries[0].size_bytes = 0;
+        let outcome = verify_signed_manifest(
+            serde_json::to_string(&manifest).expect("json"),
+            String::new(),
+        )
+        .expect("no hard error");
+        assert!(!outcome.ok, "size_bytes 0 must be rejected");
+
+        // Filename with a path separator.
+        for filename in [
+            "../evil.otg",
+            "sub/dir/evil.otg",
+            "back\\slash.otg",
+            "..",
+            ".",
+        ] {
+            let mut manifest = sample_manifest();
+            manifest.entries[0].filename = filename.into();
+            let outcome = verify_signed_manifest(
+                serde_json::to_string(&manifest).expect("json"),
+                String::new(),
+            )
+            .expect("no hard error");
+            assert!(!outcome.ok, "filename {filename:?} must be rejected");
+        }
+
+        // Non-https mirror.
+        let mut manifest = sample_manifest();
+        manifest.entries[0].mirrors = vec!["file:///evil".into()];
+        let outcome = verify_signed_manifest(
+            serde_json::to_string(&manifest).expect("json"),
+            String::new(),
+        )
+        .expect("no hard error");
+        assert!(!outcome.ok, "file:/// mirror must be rejected");
+        let mut manifest = sample_manifest();
+        manifest.mirrors = vec!["http://insecure.example".into()];
+        let outcome = verify_signed_manifest(
+            serde_json::to_string(&manifest).expect("json"),
+            String::new(),
+        )
+        .expect("no hard error");
+        assert!(!outcome.ok, "http mirror must be rejected");
+    }
+
+    #[test]
+    fn resource_registry_caps_live_handles() {
+        let mut handles = Vec::new();
+        let mut hit_cap = false;
+        for _ in 0..MAX_RESOURCES + 1 {
+            match load_graph_from_otg_bytes(sample_otg_bytes()) {
+                Ok(info) => handles.push(info.handle),
+                Err(FfiError::TooManyResources(_)) => {
+                    hit_cap = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected error {e}"),
+            }
+        }
+        assert!(hit_cap, "the registry must cap live handles");
+        for handle in handles {
+            release_resource(handle);
+        }
+        // After releasing, allocation works again.
+        let info = load_graph_from_otg_bytes(sample_otg_bytes()).expect("load after release");
+        release_resource(info.handle);
+    }
+
+    #[test]
+    fn registry_survives_poisoned_lock() {
+        // Poison the registry mutex by panicking while it is held, then
+        // verify later calls still work (the lock is recovered, not sticky).
+        {
+            let guard = lock_registry();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = &guard;
+                panic!("poison the registry");
+            }));
+            assert!(result.is_err());
+        }
+        let info = load_graph_from_otg_bytes(sample_otg_bytes()).expect("load after poison");
+        release_resource(info.handle);
     }
 
     #[test]
