@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate as core;
 use crate::{
@@ -49,11 +49,11 @@ pub enum FfiError {
 }
 
 /// A loaded resource referenced by handle: a routing graph or a DEM tile.
-/// Not `Debug` because `FastPathsRouter` caches contraction hierarchies in
-/// a `RefCell` and does not implement `Debug`. The `Graph` variant is boxed
-/// so the small `Dem` variant does not inflate the enum.
+/// Not `Debug` because `FastPathsRouter` caches contraction hierarchies and
+/// does not implement `Debug`. Graphs are shared as `Arc` so the registry
+/// lock can be released before an expensive routing call runs.
 enum Resource {
-    Graph(Box<FastPathsRouter>),
+    Graph(Arc<FastPathsRouter>),
     Dem(TileDem),
 }
 
@@ -71,30 +71,41 @@ fn alloc_handle(resource: Resource) -> Result<u32, FfiError> {
     Ok(handle)
 }
 
-fn with_resource<T>(
+/// Runs `f` against the graph at `handle`.
+///
+/// The registry lock is released before `f` runs: a graph resource is shared
+/// through an `Arc`, so first-route hierarchy preparation (which can take
+/// seconds on a large graph) blocks only that graph's own hierarchy mutex,
+/// not every other registry operation.
+fn with_graph<T>(
     handle: u32,
-    f: impl FnOnce(&Resource) -> Result<T, FfiError>,
+    f: impl FnOnce(&FastPathsRouter) -> Result<T, FfiError>,
 ) -> Result<T, FfiError> {
-    // The registry lock is held for the duration of the call: the facade
-    // targets one UI thread per platform, so contention is not expected, and
-    // this keeps `FastPathsRouter` (which is not `Sync`) safely contained.
+    let router: Arc<FastPathsRouter> = {
+        let map = resources().lock().map_err(|_| FfiError::LockPoisoned)?;
+        match map.get(&handle) {
+            Some(Resource::Graph(g)) => Arc::clone(g),
+            Some(Resource::Dem(_)) => return Err(FfiError::NotAGraph(handle)),
+            None => return Err(FfiError::UnknownHandle(handle)),
+        }
+    };
+    f(&router)
+}
+
+/// Runs `f` against the DEM tile at `handle`. DEM operations are cheap, so
+/// the registry lock is held for the duration (this keeps `TileDem` safely
+/// contained without cloning grid data).
+fn with_dem<T>(
+    handle: u32,
+    f: impl FnOnce(&TileDem) -> Result<T, FfiError>,
+) -> Result<T, FfiError> {
     let map = resources().lock().map_err(|_| FfiError::LockPoisoned)?;
-    f(map.get(&handle).ok_or(FfiError::UnknownHandle(handle))?)
-}
-
-/// Loads a resource from `map` as a graph, or reports the mismatch.
-fn as_graph(handle: u32, resource: &Resource) -> Result<&FastPathsRouter, FfiError> {
-    match resource {
-        Resource::Graph(g) => Ok(g),
-        Resource::Dem(_) => Err(FfiError::NotAGraph(handle)),
-    }
-}
-
-fn as_dem(handle: u32, resource: &Resource) -> Result<&TileDem, FfiError> {
-    match resource {
-        Resource::Dem(d) => Ok(d),
-        Resource::Graph(_) => Err(FfiError::NotADem(handle)),
-    }
+    let dem = match map.get(&handle) {
+        Some(Resource::Dem(d)) => d,
+        Some(Resource::Graph(_)) => return Err(FfiError::NotADem(handle)),
+        None => return Err(FfiError::UnknownHandle(handle)),
+    };
+    f(dem)
 }
 
 /// Information about a successfully loaded `.otg` graph.
@@ -123,7 +134,7 @@ pub fn load_graph_from_otg_bytes(bytes: Vec<u8>) -> Result<GraphInfo, FfiError> 
         max_lon: graph.bbox().max_lon,
         handle: 0,
     };
-    let handle = alloc_handle(Resource::Graph(Box::new(FastPathsRouter::new(graph))))?;
+    let handle = alloc_handle(Resource::Graph(Arc::new(FastPathsRouter::new(graph))))?;
     Ok(GraphInfo { handle, ..info })
 }
 
@@ -178,8 +189,8 @@ pub fn snap_to_trail(
     max_distance_m: f64,
 ) -> Result<SnapFix, FfiError> {
     let coord = Coord { lat, lon };
-    let snapped = with_resource(handle, |r| {
-        as_graph(handle, r)?
+    let snapped = with_graph(handle, |router| {
+        router
             .snap_point(coord, max_distance_m)
             .map_err(|e| FfiError::Core(e.to_string()))
     })?;
@@ -240,8 +251,8 @@ pub fn route_on_trail(
     profile: u8,
 ) -> Result<RouteResult, FfiError> {
     let profile = profile_from_u8(profile)?;
-    let route = with_resource(handle, |r| {
-        as_graph(handle, r)?
+    let route = with_graph(handle, |router| {
+        router
             .route_between(
                 Coord {
                     lat: from_lat,
@@ -321,12 +332,8 @@ pub fn elevation_profile_from_dem(
             "coords_flat contains an out-of-range or non-finite coordinate".into(),
         ));
     }
-    let profile = with_resource(handle, |r| {
-        Ok::<_, FfiError>(compute_elevation_profile(
-            &points,
-            as_dem(handle, r)?,
-            hysteresis_m,
-        ))
+    let profile = with_dem(handle, |dem| {
+        Ok::<_, FfiError>(compute_elevation_profile(&points, dem, hysteresis_m))
     })?;
     Ok(ElevationProfileResult {
         total_distance_m: profile.total_distance_m,

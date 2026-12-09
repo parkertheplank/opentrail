@@ -15,9 +15,9 @@
 //! hierarchies (`fast_paths`), weighting edges by the requested
 //! [`RoutingProfile`] (hiking / backpacking / trail running).
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Read;
+use std::sync::Mutex;
 
 use fast_paths::FastGraph;
 use rstar::{PointDistance, RTree, RTreeObject, AABB};
@@ -679,8 +679,9 @@ impl PointDistance for SnapNode {
 /// (contraction hierarchies).
 ///
 /// Contraction hierarchies are prepared lazily per [`RoutingProfile`] the
-/// first time a route is computed with that profile, then cached. The cache is
-/// interior-mutable so [`TrailRouter`] can be implemented on `&self`.
+/// first time a route is computed with that profile, then cached. The cache
+/// is a mutex-guarded map so [`TrailRouter`] can be implemented on `&self`;
+/// routing runs against the *borrowed* prepared graph, never a clone.
 pub struct FastPathsRouter {
     graph: TrailGraph,
     rtree: RTree<SnapNode>,
@@ -691,7 +692,10 @@ pub struct FastPathsRouter {
     component_of: Vec<u32>,
     /// Label of the largest connected component.
     main_component: u32,
-    prepared: RefCell<HashMap<RoutingProfile, FastGraph>>,
+    /// Contraction hierarchies, prepared lazily per [`RoutingProfile`] and
+    /// cached. Routing runs against the *borrowed* prepared graph inside
+    /// this mutex — no clone per call.
+    prepared: Mutex<HashMap<RoutingProfile, FastGraph>>,
 }
 
 impl FastPathsRouter {
@@ -735,7 +739,7 @@ impl FastPathsRouter {
             graph,
             rtree,
             edge_lookup,
-            prepared: RefCell::new(HashMap::new()),
+            prepared: Mutex::new(HashMap::new()),
         }
     }
 
@@ -776,13 +780,19 @@ impl FastPathsRouter {
         fast_paths::prepare(&input)
     }
 
-    /// Prepared (and cached) contraction hierarchy for `profile`.
-    fn hierarchy_for(&self, profile: RoutingProfile) -> FastGraph {
-        let mut cache = self.prepared.borrow_mut();
-        cache
+    /// Runs `f` against the prepared (and cached) contraction hierarchy for
+    /// `profile`, without cloning the graph.
+    ///
+    /// The hierarchy is prepared on first use for the profile; preparation
+    /// can take seconds on large graphs, so callers that must not block a
+    /// shared lock (for example the FFI resource registry) acquire the
+    /// resource handle first and release the registry before calling here.
+    fn with_hierarchy<R>(&self, profile: RoutingProfile, f: impl FnOnce(&FastGraph) -> R) -> R {
+        let mut cache = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
+        let hierarchy = cache
             .entry(profile)
-            .or_insert_with(|| self.prepare_fast_graph(profile))
-            .clone()
+            .or_insert_with(|| self.prepare_fast_graph(profile));
+        f(hierarchy)
     }
 }
 
@@ -886,18 +896,23 @@ impl FastPathsRouter {
             });
         }
 
-        let hierarchy = self.hierarchy_for(profile);
-        let path = fast_paths::calc_path(&hierarchy, start.node as usize, end.node as usize)
+        // The path is computed against the borrowed prepared graph; nothing
+        // is cloned per call (preparation itself happens once per profile).
+        let path_nodes: Vec<u32> = self
+            .with_hierarchy(profile, |hierarchy| {
+                fast_paths::calc_path(hierarchy, start.node as usize, end.node as usize).map(
+                    |path| {
+                        path.get_nodes()
+                            .iter()
+                            .map(|&n| u32::try_from(n).unwrap_or(u32::MAX))
+                            .collect()
+                    },
+                )
+            })
             .ok_or(RouterError::NoRoute {
                 from: start.node,
                 to: end.node,
             })?;
-
-        let path_nodes: Vec<u32> = path
-            .get_nodes()
-            .iter()
-            .map(|&n| u32::try_from(n).unwrap_or(u32::MAX))
-            .collect();
         let nodes = self.graph.nodes();
         let mut coords: Vec<Coord> = Vec::with_capacity(path_nodes.len());
         let mut leg_distance_m: Vec<f64> = Vec::with_capacity(path_nodes.len().saturating_sub(1));
