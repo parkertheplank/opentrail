@@ -30,12 +30,14 @@ pub struct FixtureWay {
     pub tags: Vec<(String, String)>,
 }
 
-/// A relation for a fixture PBF (way members only).
+/// A relation for a fixture PBF (way and relation members, no roles).
 #[derive(Debug, Clone)]
 pub struct FixtureRelation {
     pub id: i64,
     pub tags: Vec<(String, String)>,
     pub way_members: Vec<i64>,
+    /// Member relation ids (appended after the way members).
+    pub relation_members: Vec<i64>,
 }
 
 /// Everything that goes into one fixture PBF.
@@ -192,12 +194,14 @@ fn primitive_block(osm: &FixtureOsm) -> Vec<u8> {
             .collect();
         pb_packed(&mut r, 2, &keys);
         pb_packed(&mut r, 3, &vals);
-        // roles_sid: all "" (string table index 0), plain int32s.
-        let roles: Vec<u64> = vec![0; relation.way_members.len()];
+        // roles_sid: all "" (string table index 0), plain int32s. Way members
+        // come first, then relation members.
+        let roles: Vec<u64> = vec![0; relation.way_members.len() + relation.relation_members.len()];
         pb_packed(&mut r, 8, &roles);
         let memids: Vec<u64> = relation
             .way_members
             .iter()
+            .chain(relation.relation_members.iter())
             .scan(0i64, |prev, &id| {
                 let delta = id - *prev;
                 *prev = id;
@@ -206,7 +210,12 @@ fn primitive_block(osm: &FixtureOsm) -> Vec<u8> {
             .collect();
         pb_packed(&mut r, 9, &memids); // sint64 memids, delta coded
                                        // types: 0=node, 1=way, 2=relation
-        let types: Vec<u64> = vec![1; relation.way_members.len()];
+        let types: Vec<u64> = relation
+            .way_members
+            .iter()
+            .map(|_| 1u64)
+            .chain(relation.relation_members.iter().map(|_| 2u64))
+            .collect();
         pb_packed(&mut r, 10, &types);
         pb_embedded(&mut group, 4, &r);
     }

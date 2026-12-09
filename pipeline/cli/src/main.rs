@@ -203,7 +203,7 @@ fn cmd_build_catalog(input: &Path, output: &Path, min_distance_m: f64) -> ExitCo
     match catalog_build::build_catalog(input, output, min_distance_m) {
         Ok(stats) => {
             println!(
-                "catalog: {} hiking relation(s): {} written, {} unassemblable, {} below {min_distance_m:.0} m",
+                "catalog: {} hiking relation(s): {} row(s) written, {} unassemblable, {} below {min_distance_m:.0} m",
                 stats.relations_total, stats.routes_written, stats.skipped_unassemblable,
                 stats.skipped_too_short
             );

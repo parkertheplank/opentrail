@@ -322,6 +322,7 @@ fn fixture_catalog_osm() -> FixtureOsm {
             ("name".into(), name.into()),
         ],
         way_members: members,
+        relation_members: Vec::new(),
     };
     let mut nodes: Vec<FixtureNode> = Vec::new();
     for (i, lon) in [10.000, 10.002, 10.004, 10.006, 10.008]
@@ -348,6 +349,14 @@ fn fixture_catalog_osm() -> FixtureOsm {
     {
         nodes.push(n(130 + i as i64, 45.030, lon));
     }
+    // Branching route: main line 140-141-142-143 with a side trail 141-144.
+    // Node 141 is a junction (degree 3), so the route splits into three
+    // polylines; every polyline must clear the default 500 m minimum.
+    nodes.push(n(140, 45.040, 10.000));
+    nodes.push(n(141, 45.040, 10.008));
+    nodes.push(n(142, 45.040, 10.016));
+    nodes.push(n(143, 45.040, 10.024));
+    nodes.push(n(144, 45.050, 10.008));
 
     FixtureOsm {
         nodes,
@@ -358,11 +367,14 @@ fn fixture_catalog_osm() -> FixtureOsm {
             w(204, vec![112, 113]),
             w(205, vec![120, 121, 122, 120]),
             w(206, vec![130, 131, 132, 133, 134]),
+            w(207, vec![140, 141, 142, 143]),
+            w(208, vec![141, 144]),
         ],
         relations: vec![
             // Continuous L-shaped route: ~1070 m.
             r(301, "hiking", "Ridge Trail", vec![201, 202]),
-            // Discontinuous: must be skipped and counted.
+            // Discontinuous: two separate polylines, both below the default
+            // minimum, counted per polyline.
             r(302, "walking", "Gap Trail", vec![203, 204]),
             // ~450 m loop: filtered by the default 500 m minimum.
             r(303, "hiking", "Short Loop", vec![205]),
@@ -370,6 +382,11 @@ fn fixture_catalog_osm() -> FixtureOsm {
             r(304, "footway", "Boardwalk", vec![206]),
             // Non-hiking route value: never enters the catalog.
             r(305, "bicycle", "Bike Route", vec![201]),
+            // Branching route: three polylines sharing osm_id 306.
+            r(306, "hiking", "Fork Trail", vec![207, 208]),
+            // Member way 999 does not exist in the extract; the route is
+            // still written from the ways that are present.
+            r(308, "hiking", "Partial Trail", vec![201, 999]),
         ],
     }
 }
@@ -390,11 +407,10 @@ fn build_catalog_schema_and_rtree() {
     ]);
     assert_eq!(code, 0, "build-catalog failed: {stdout}{stderr}");
     assert!(
-        stdout.contains("2 written"),
-        "expected 2 routes, got: {stdout}"
+        stdout.contains("6 row(s) written"),
+        "expected 6 polyline rows, got: {stdout}"
     );
-    assert!(stdout.contains("1 unassemblable"), "{stdout}");
-    assert!(stdout.contains("1 below"), "{stdout}");
+    assert!(stdout.contains("3 below"), "{stdout}");
 
     let conn = rusqlite::Connection::open(&catalog).unwrap();
 
@@ -407,7 +423,7 @@ fn build_catalog_schema_and_rtree() {
         )
         .unwrap()
     };
-    assert_eq!(meta("schema_version"), "1");
+    assert_eq!(meta("schema_version"), "2");
     assert!(
         meta("built_at").contains("T"),
         "built_at: {}",
@@ -423,7 +439,77 @@ fn build_catalog_schema_and_rtree() {
     let count: i64 = conn
         .query_row("SELECT count(*) FROM routes", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(count, 2, "hiking + footway routes only");
+    assert_eq!(count, 6, "Ridge + Boardwalk + 3 Fork branches + Partial");
+
+    // Exactly one segment_no = 0 (longest polyline) per route.
+    let multi: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM (SELECT osm_id FROM routes WHERE segment_no = 0 GROUP BY osm_id HAVING count(*) > 1)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(multi, 0);
+    // segment_no values are dense 0..n per route.
+    let gaps: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM routes r WHERE NOT EXISTS (
+                SELECT 1 FROM routes r2 WHERE r2.osm_id = r.osm_id AND r2.segment_no = r.segment_no - 1
+             ) AND r.segment_no > 0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(gaps, 0);
+
+    // The branch route (306) yields three rows sharing one osm_id, longest
+    // first: the 2-edge main-line half (~1258 m), the side trail (~1113 m),
+    // then the other main-line half (~629 m).
+    let mut stmt = conn
+        .prepare(
+            "SELECT segment_no, distance_m, geometry FROM routes WHERE osm_id = 306 ORDER BY segment_no",
+        )
+        .unwrap();
+    let fork: Vec<(i64, f64, Vec<u8>)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(fork.len(), 3, "junction splits the route into 3 polylines");
+    assert_eq!(
+        fork.iter().map(|(s, _, _)| *s).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    assert!(
+        fork[0].1 > fork[1].1 && fork[1].1 > fork[2].1,
+        "longest first: {:?}",
+        fork.iter().map(|(_, d, _)| d).collect::<Vec<_>>()
+    );
+    // Longest branch is the two-edge half 141 -> 143 (traced from the
+    // junction node). (PBF nanodegree encoding adds tiny float noise, so
+    // coordinates are compared with a small tolerance.)
+    let fork_points = decode_geometry(&fork[0].2).unwrap();
+    assert_eq!(fork_points.len(), 3);
+    let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9;
+    assert!(
+        near(fork_points[0], (45.040, 10.008)),
+        "{:?}",
+        fork_points[0]
+    );
+    assert!(
+        near(*fork_points.last().unwrap(), (45.040, 10.024)),
+        "{:?}",
+        fork_points.last().unwrap()
+    );
+    // Every other branch touches the junction point at one of its ends.
+    for (segment_no, _, geometry) in fork.iter().skip(1) {
+        let pts = decode_geometry(geometry).unwrap();
+        assert!(
+            near(pts[0], (45.040, 10.008)) || near(*pts.last().unwrap(), (45.040, 10.008)),
+            "row {segment_no}: {:?}",
+            pts
+        );
+    }
 
     let (_osm_id, distance, is_loop, name): (i64, f64, i64, String) = conn
         .query_row(
@@ -439,6 +525,16 @@ fn build_catalog_schema_and_rtree() {
         (1000.0..=1150.0).contains(&distance),
         "unexpected distance {distance}"
     );
+
+    // The route with a missing member way is still written from way 201.
+    let partial_points: usize = conn
+        .query_row(
+            "SELECT length(geometry) FROM routes WHERE osm_id = 308",
+            [],
+            |row| Ok((row.get::<_, i64>(0).unwrap() as usize - 4) / 16),
+        )
+        .unwrap();
+    assert_eq!(partial_points, 5, "only the present member way's nodes");
 
     // The index on osm_id exists.
     let idx: i64 = conn
@@ -491,7 +587,8 @@ fn build_catalog_schema_and_rtree() {
     let (lat, lon) = *points.last().unwrap();
     assert!((lat - 45.004).abs() < 1e-9 && (lon - 10.008).abs() < 1e-9);
 
-    // --min-distance-m 0 keeps the short loop and flags it as a loop.
+    // --min-distance-m 0 keeps the short loop and the two Gap Trail halves,
+    // and flags the loop as a loop.
     let catalog0 = dir.join("catalog0.sqlite");
     let (code, stdout, stderr) = run(&[
         "build-catalog",
@@ -513,7 +610,200 @@ fn build_catalog_schema_and_rtree() {
     let count0: i64 = conn0
         .query_row("SELECT count(*) FROM routes", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(count0, 3);
+    // 6 from before + the short loop + both Gap Trail halves.
+    assert_eq!(count0, 9);
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn build_catalog_super_route_relation_members() {
+    let dir = unique_tmp("catalog-super");
+    let n = |id: i64, lat: f64, lon: f64| FixtureNode {
+        id,
+        lat,
+        lon,
+        tags: vec![],
+    };
+    let w = |id: i64, node_ids: Vec<i64>| FixtureWay {
+        id,
+        node_ids,
+        tags: vec![("highway".into(), "path".into())],
+    };
+    let mut osm = FixtureOsm::default();
+    for (i, lon) in [10.000, 10.004, 10.008, 10.012, 10.016]
+        .into_iter()
+        .enumerate()
+    {
+        osm.nodes.push(n(401 + i as i64, 46.000, lon));
+    }
+    // Way 401 = nodes 401..403, way 402 = nodes 403..405 (continues from 403).
+    osm.ways.push(w(401, vec![401, 402, 403]));
+    osm.ways.push(w(402, vec![403, 404, 405]));
+    // Inner route holds only the second way; the outer route includes the
+    // first way and the inner route as a member.
+    osm.relations.push(FixtureRelation {
+        id: 501,
+        tags: vec![
+            ("type".into(), "route".into()),
+            ("route".into(), "hiking".into()),
+            ("name".into(), "Inner Route".into()),
+        ],
+        way_members: vec![402],
+        relation_members: Vec::new(),
+    });
+    osm.relations.push(FixtureRelation {
+        id: 502,
+        tags: vec![
+            ("type".into(), "route".into()),
+            ("route".into(), "hiking".into()),
+            ("name".into(), "Outer Route".into()),
+        ],
+        way_members: vec![401],
+        relation_members: vec![501],
+    });
+    let pbf = dir.join("fixture.osm.pbf");
+    opentrail_pipeline::pbf_fixture::write_osm_pbf(&pbf, &osm).unwrap();
+
+    let catalog = dir.join("catalog.sqlite");
+    let (code, stdout, stderr) = run(&[
+        "build-catalog",
+        "--input",
+        pbf.to_str().unwrap(),
+        "--output",
+        catalog.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "build-catalog failed: {stdout}{stderr}");
+
+    let conn = rusqlite::Connection::open(&catalog).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM routes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 2, "inner + outer route");
+
+    // The outer route's geometry includes the inner route's ways, joined at
+    // the shared node 403: one 5-point polyline.
+    let blob: Vec<u8> = conn
+        .query_row("SELECT geometry FROM routes WHERE osm_id = 502", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let points = decode_geometry(&blob).expect("geometry decodes");
+    assert_eq!(points.len(), 5);
+    assert_eq!(points[0], (46.000, 10.000));
+    assert_eq!(*points.last().unwrap(), (46.000, 10.016));
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn build_catalog_antimeridian_two_rtree_rows() {
+    let dir = unique_tmp("catalog-antimeridian");
+    let n = |id: i64, lat: f64, lon: f64| FixtureNode {
+        id,
+        lat,
+        lon,
+        tags: vec![],
+    };
+    let way = FixtureWay {
+        id: 601,
+        node_ids: vec![601, 602, 603, 604],
+        tags: vec![("highway".into(), "path".into())],
+    };
+    let osm = FixtureOsm {
+        nodes: vec![
+            n(601, 45.000, 179.999),
+            n(602, 45.000, 180.000),
+            n(603, 45.001, -179.999),
+            n(604, 45.002, -179.998),
+        ],
+        ways: vec![way],
+        relations: vec![FixtureRelation {
+            id: 701,
+            tags: vec![
+                ("type".into(), "route".into()),
+                ("route".into(), "hiking".into()),
+                ("name".into(), "Dateline Trail".into()),
+            ],
+            way_members: vec![601],
+            relation_members: Vec::new(),
+        }],
+    };
+    let pbf = dir.join("fixture.osm.pbf");
+    opentrail_pipeline::pbf_fixture::write_osm_pbf(&pbf, &osm).unwrap();
+
+    let catalog = dir.join("catalog.sqlite");
+    let (code, stdout, stderr) = run(&[
+        "build-catalog",
+        "--input",
+        pbf.to_str().unwrap(),
+        "--output",
+        catalog.to_str().unwrap(),
+        "--min-distance-m",
+        "0",
+    ]);
+    assert_eq!(code, 0, "build-catalog failed: {stdout}{stderr}");
+
+    let conn = rusqlite::Connection::open(&catalog).unwrap();
+    let (_min_lat, _max_lat, min_lon, max_lon): (f64, f64, f64, f64) = conn
+        .query_row(
+            "SELECT min_lat, max_lat, min_lon, max_lon FROM routes WHERE osm_id = 701",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert!(
+        min_lon > max_lon,
+        "wrapped bounds must have min_lon > max_lon: {min_lon} > {max_lon}"
+    );
+    assert!((min_lon - 179.999).abs() < 1e-9, "{min_lon}");
+    assert!((max_lon + 179.998).abs() < 1e-9, "{max_lon}");
+
+    // One R-tree row spanning the full longitude range: bbox queries on
+    // either side of the antimeridian find the route (the wrapped, exact
+    // bounds live in `routes`).
+    let rtree_rows: Vec<(f64, f64, f64, f64)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT min_lat, max_lat, min_lon, max_lon FROM route_rtree WHERE id = (
+                    SELECT id FROM routes WHERE osm_id = 701
+                 )",
+            )
+            .unwrap();
+        stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    };
+    assert_eq!(rtree_rows.len(), 1);
+    assert!(
+        rtree_rows
+            .iter()
+            .any(|&(_, _, min, max)| (min + 180.0).abs() < 1e-9 && (max - 180.0).abs() < 1e-9),
+        "{rtree_rows:?}"
+    );
+
+    // A bbox query on either side of the antimeridian finds the route.
+    let hit_east: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM route_rtree WHERE min_lon <= 179.9995 AND max_lon >= 179.9995
+             AND min_lat <= 45.0 AND max_lat >= 45.0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(hit_east, 1);
+    let hit_west: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM route_rtree WHERE min_lon <= -179.999 AND max_lon >= -179.999
+             AND min_lat <= 45.001 AND max_lat >= 45.001",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(hit_west, 1);
 
     fs::remove_dir_all(&dir).ok();
 }

@@ -117,25 +117,34 @@ opentrail-pipeline build-catalog \
   --input region.osm.pbf --output out/catalog.sqlite [--min-distance-m 500]
 ```
 
-Extracts every OSM hiking route relation (`route=hiking|footway|walking`),
-assembles its member ways into one continuous line (relations whose ways do
-not form a single line are skipped and counted in the output), computes the
-haversine length with the [`geo`](https://crates.io/crates/geo) crate, and
-writes the SQLite database with [`rusqlite`](https://crates.io/crates/rusqlite)
-(bundled SQLite, R-Tree enabled). The database is written to a temp file and
-renamed atomically on success; everything runs in one transaction, followed by
-`VACUUM`.
+Extracts every OSM hiking route relation (`route=hiking|footway|walking`) and
+treats its member ways as an **undirected graph** joined at shared nodes.
+Ways missing from the extract are simply absent (the route is not rejected as
+a whole), and a way with a node that has no coordinates is split at that
+node. The graph is split at every node whose degree is not 2, so the result
+is a set of non-branching polylines — a route with alternates or side trails
+yields several rows that share one `osm_id`, ordered longest first
+(`segment_no` 0 = longest, then 1, 2, ...; `is_loop` is per polyline).
+Relation members that are themselves hiking route relations (super-routes)
+are resolved recursively, up to a bounded nesting depth. Polylines shorter
+than `--min-distance-m` are dropped (counted per polyline). The haversine
+length uses the [`geo`](https://crates.io/crates/geo) crate; the database is
+written with [`rusqlite`](https://crates.io/crates/rusqlite) (bundled SQLite,
+R-Tree enabled) to a temp file and renamed atomically on success; everything
+runs in one transaction, followed by `VACUUM`.
 
 **Schema contract** (the Flutter app is written against this — do not change
 without bumping `meta.schema_version`):
 
 ```sql
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
--- rows: ('schema_version', '1'), ('built_at', RFC 3339), ('source', input path)
+-- rows: ('schema_version', '2'), ('built_at', RFC 3339), ('source', input path)
 
 CREATE TABLE routes (
   id INTEGER PRIMARY KEY,
-  osm_id INTEGER NOT NULL, name TEXT, ref TEXT,
+  osm_id INTEGER NOT NULL,
+  segment_no INTEGER NOT NULL,   -- 0 for the longest polyline of a route
+  name TEXT, ref TEXT,
   distance_m REAL NOT NULL, is_loop INTEGER NOT NULL,
   min_lat REAL NOT NULL, max_lat REAL NOT NULL, min_lon REAL NOT NULL, max_lon REAL NOT NULL,
   tags_json TEXT NOT NULL,
@@ -148,6 +157,14 @@ CREATE VIRTUAL TABLE route_rtree USING rtree(id, min_lat, max_lat, min_lon, max_
 `geometry` is little-endian: a `u32` point count followed by that many
 `f64 lat, f64 lon` pairs (8-byte little-endian each). Bounding-box queries go
 through `route_rtree`; `tags_json` is a JSON object of all relation tags.
+
+**Antimeridian**: a polyline that crosses ±180° is stored with its true
+wrapped bounds in `routes`, where `min_lon > max_lon` signals the crossing.
+Its `route_rtree` row spans the full longitude range
+`(-180, 180)` at its latitude band so bounding-box queries from either side
+still find it — SQLite R-tree rows have a unique `id` and cannot represent a
+wrapped longitude span directly, and the app joins `routes.id =
+route_rtree.id`.
 
 ### Stage 6 — trail-snapping graph (`.otg`)
 
