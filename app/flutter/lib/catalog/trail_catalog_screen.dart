@@ -37,14 +37,15 @@ class TrailCatalogController {
     ));
   }
 
-  CatalogRoute? routeById(int id) => repository.routeById(id);
+  CatalogRoute? routeByOsmId(int osmId) => repository.routeByOsmId(osmId);
 
-  Future<bool> isSaved(int routeId) => savedRoutes.isSaved(routeId);
+  Future<bool> isSaved(int osmId) => savedRoutes.isSaved(osmId);
 
   Future<bool> saveRoute(CatalogRoute route) =>
-      savedRoutes.save(routeId: route.id, name: route.displayName);
+      savedRoutes.save(osmId: route.osmId, name: route.displayName);
 
-  Future<bool> forgetRoute(CatalogRoute route) => savedRoutes.forget(route.id);
+  Future<bool> forgetRoute(CatalogRoute route) =>
+      savedRoutes.forget(route.osmId);
 }
 
 /// Bottom sheet listing the routes in the visible map area.
@@ -193,7 +194,7 @@ class _RouteListTileState extends State<_RouteListTile> {
   @override
   void initState() {
     super.initState();
-    widget.controller.isSaved(widget.route.id).then((saved) {
+    widget.controller.isSaved(widget.route.osmId).then((saved) {
       if (mounted) setState(() => _saved = saved);
     });
   }

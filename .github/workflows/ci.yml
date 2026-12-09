@@ -32,10 +32,15 @@ jobs:
         run: cargo test --workspace
 
   flutter:
-    name: Flutter (analyze, tests)
+    name: Flutter (analyze, tests, Android build)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
 
       - uses: subosito/flutter-action@v2
         with:
@@ -46,6 +51,8 @@ jobs:
         working-directory: app/flutter
         run: flutter pub get
 
+      # Warnings fail the build; only infos are non-fatal (the known
+      # package:flutter/material.dart deprecation).
       - name: Analyze
         working-directory: app/flutter
         # Warnings fail the job (--no-fatal-infos keeps info-level findings
@@ -55,6 +62,11 @@ jobs:
       - name: Tests
         working-directory: app/flutter
         run: flutter test
+
+      # Checks the Android platform project (task A) on every push.
+      - name: Build debug APK
+        working-directory: app/flutter
+        run: flutter build apk --debug
 
   pipeline:
     name: Pipeline scripts (Docker, tiny fixtures)

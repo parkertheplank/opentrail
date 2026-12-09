@@ -10,30 +10,41 @@
 /// other sensitive data — only the route catalog ids and names the user
 /// explicitly saved for offline use. The SQLCipher vault takes over the
 /// whole file as soon as the core lands.
+///
+/// The file is written atomically (temp file + rename) under a lock, and a
+/// corrupt file is renamed aside and replaced by an empty store, so the app
+/// keeps working after a crash or a corrupted write.
 library;
 
 import 'dart:convert';
 import 'dart:io';
 
+import '../support/async_mutex.dart';
+import '../support/backup_exclusion.dart';
+
 /// One saved route reference.
+///
+/// Routes are keyed by their stable OpenStreetMap id ([osmId]); catalog-
+/// internal row numbers change on every catalog rebuild and must never be
+/// persisted.
 class SavedRoute {
   const SavedRoute({
-    required this.routeId,
+    required this.osmId,
     required this.name,
     required this.savedAt,
   });
 
-  final int routeId;
+  final int osmId;
   final String name;
 
   /// RFC 3339 timestamp when the route was saved.
   final String savedAt;
 
   Map<String, Object?> toJson() =>
-      {'route_id': routeId, 'name': name, 'saved_at': savedAt};
+      {'osm_id': osmId, 'name': name, 'saved_at': savedAt};
 
   static SavedRoute fromJson(Map<String, Object?> json) => SavedRoute(
-        routeId: (json['route_id'] as num).toInt(),
+        osmId: (json['osm_id'] as num).toInt(),
         name: json['name'] as String,
         savedAt: json['saved_at'] as String,
       );
@@ -45,13 +56,13 @@ abstract interface class SavedRoutesRepository {
   Future<List<SavedRoute>> savedRoutes();
 
   /// Stores a route; returns true when it was newly added.
-  Future<bool> save({required int routeId, required String name});
+  Future<bool> save({required int osmId, required String name});
 
   /// Removes a saved route; returns true when it existed.
-  Future<bool> forget(int routeId);
+  Future<bool> forget(int osmId);
 
-  /// Whether [routeId] is saved.
-  Future<bool> isSaved(int routeId);
+  /// Whether [osmId] is saved.
+  Future<bool> isSaved(int osmId);
 }
 
 /// Temporary, **unencrypted** file-backed implementation (see library docs).
@@ -63,31 +74,73 @@ class FileSavedRoutesRepository implements SavedRoutesRepository {
   final File file;
   final DateTime Function() _now;
 
-  Future<Map<int, SavedRoute>> _load() async {
+  /// Serialises read-modify-write cycles so concurrent `save` calls cannot
+  /// interleave and corrupt the file.
+  final AsyncMutex _lock = AsyncMutex();
+
+  File get _tmpFile => File('${file.path}.tmp');
+
+  /// Lock-free load used by the write path (which already holds the lock).
+  Future<Map<int, SavedRoute>> _loadUnlocked() async {
     if (!await file.exists()) return {};
     final text = await file.readAsString();
     if (text.trim().isEmpty) return {};
-    final decoded = jsonDecode(text) as Map<String, Object?>;
-    final list = decoded['saved_routes'] as List<Object?>? ?? const [];
-    final map = <int, SavedRoute>{};
-    for (final entry in list) {
-      final route = SavedRoute.fromJson(entry! as Map<String, Object?>);
-      map[route.routeId] = route;
+    try {
+      final decoded = jsonDecode(text);
+      if (decoded is! Map<String, Object?>) {
+        throw const FormatException('saved routes file is not a JSON object');
+      }
+      final list = decoded['saved_routes'] as List<Object?>? ?? const [];
+      final map = <int, SavedRoute>{};
+      for (final entry in list) {
+        final route = SavedRoute.fromJson(entry! as Map<String, Object?>);
+        map[route.osmId] = route;
+      }
+      return map;
+    } on FormatException {
+      await _renameCorruptAside();
+      return {};
+    } on TypeError {
+      await _renameCorruptAside();
+      return {};
     }
-    return map;
   }
 
-  Future<void> _write(Map<int, SavedRoute> routes) async {
+  /// A corrupt file must not take the saved routes down with it: rename it
+  /// aside for inspection and start an empty store.
+  Future<void> _renameCorruptAside() async {
+    try {
+      if (await file.exists()) {
+        final stamp = DateTime.now().toUtc().millisecondsSinceEpoch;
+        await file.rename('${file.path}.corrupt-$stamp');
+      }
+    } on FileSystemException {
+      // Best effort; the empty store is written over it anyway.
+    }
+  }
+
+  Future<Map<int, SavedRoute>> _load() => _lock.run(_loadUnlocked);
+
+  /// Atomic write: temp file + rename, so a crash mid-write leaves the
+  /// previous file (or the temp) — never a torn `saved_routes.json`.
+  Future<void> _writeUnlocked(Map<int, SavedRoute> routes) async {
     await file.parent.create(recursive: true);
+    // Saved routes are device-local and re-creatable by re-saving; keep the
+    // file out of iCloud backups (no-op on non-iOS platforms).
+    await excludeFromIcloudBackup(file.path);
     final ordered = routes.values.toList()
       ..sort((a, b) => a.savedAt.compareTo(b.savedAt));
-    await file.writeAsString(jsonEncode({
-      'format_version': 1,
-      'note': 'TEMPORARY unencrypted store for saved route references only. '
-          'Never store recorded GPS tracks here; replaced by the '
-          'SQLCipher vault from the Rust core.',
-      'saved_routes': [for (final r in ordered) r.toJson()],
-    }));
+    await _tmpFile.writeAsString(
+      jsonEncode({
+        'format_version': 1,
+        'note': 'TEMPORARY unencrypted store for saved route references only. '
+            'Never store recorded GPS tracks here; replaced by the '
+            'SQLCipher vault from the Rust core.',
+        'saved_routes': [for (final r in ordered) r.toJson()],
+      }),
+      flush: true,
+    );
+    await _tmpFile.rename(file.path);
   }
 
   @override
@@ -99,29 +152,29 @@ class FileSavedRoutesRepository implements SavedRoutesRepository {
   }
 
   @override
-  Future<bool> save({required int routeId, required String name}) async {
-    final routes = await _load();
-    final existed = routes.containsKey(routeId);
-    routes[routeId] = SavedRoute(
-      routeId: routeId,
-      name: name,
-      savedAt: existed ? routes[routeId]!.savedAt : _now().toIso8601String(),
-    );
-    await _write(routes);
-    return !existed;
-  }
+  Future<bool> save({required int osmId, required String name}) =>
+      _lock.run(() async {
+        final routes = await _loadUnlocked();
+        final existed = routes.containsKey(osmId);
+        routes[osmId] = SavedRoute(
+          osmId: osmId,
+          name: name,
+          savedAt: existed ? routes[osmId]!.savedAt : _now().toIso8601String(),
+        );
+        await _writeUnlocked(routes);
+        return !existed;
+      });
 
   @override
-  Future<bool> forget(int routeId) async {
-    final routes = await _load();
-    final existed = routes.remove(routeId) != null;
-    if (existed) {
-      await _write(routes);
-    }
-    return existed;
-  }
+  Future<bool> forget(int osmId) => _lock.run(() async {
+        final routes = await _loadUnlocked();
+        final existed = routes.remove(osmId) != null;
+        if (existed) {
+          await _writeUnlocked(routes);
+        }
+        return existed;
+      });
 
   @override
-  Future<bool> isSaved(int routeId) async =>
-      (await _load()).containsKey(routeId);
+  Future<bool> isSaved(int osmId) async => (await _load()).containsKey(osmId);
 }

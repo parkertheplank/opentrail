@@ -260,7 +260,17 @@ class _FoundLandPanel extends StatelessWidget {
 
   Future<void> _launch(BuildContext context, String url) async {
     final uri = Uri.tryParse(url);
-    if (uri == null || !await canLaunchUrl(uri)) {
+    // Only https links are opened: an http (or custom-scheme) link could be
+    // intercepted or would hand data to an arbitrary handler.
+    if (uri == null || uri.scheme != 'https') {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Only https links can be opened ($url)')),
+        );
+      }
+      return;
+    }
+    if (!await canLaunchUrl(uri)) {
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Could not open $url')),

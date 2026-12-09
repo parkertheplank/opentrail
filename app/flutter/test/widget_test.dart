@@ -31,19 +31,23 @@ void main() {
 
   test('style table keeps the topo style live and the overlay pack-gated', () {
     // Pure data check of the style switcher table. The public-lands overlay
-    // is only selectable when its pack is installed; the map screen applies
-    // that gate from the real PackStore state.
+    // reuses the topo basemap URL and adds the PMTiles source and layers to
+    // the loaded style; the chip is only selectable while the pack is
+    // installed.
     const topo = MapStyleOption(
       label: 'Topo Vector',
       styleUrl: 'https://demotiles.maplibre.org/style.json',
     );
     expect(topo.enabled, isTrue);
+    expect(topo.isLandsOverlay, isFalse);
     const overlay = MapStyleOption(
       label: 'Public Lands Overlay',
-      styleUrl: null,
+      styleUrl: 'https://demotiles.maplibre.org/style.json',
+      isLandsOverlay: true,
       enabled: false,
     );
     expect(overlay.enabled, isFalse,
         reason: 'overlay needs the public-lands pack installed');
+    expect(overlay.isLandsOverlay, isTrue);
   });
 }
