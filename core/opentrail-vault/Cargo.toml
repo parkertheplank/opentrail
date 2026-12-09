@@ -13,6 +13,14 @@ opentrail-core = { path = "../opentrail-core" }
 # plain bundled SQLite the CLI needs, so both crates compile against one build.
 rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl"] }
 thiserror = "2"
+# Zeroizes key material on drop so a freed `RawKeyProvider` leaves no readable
+# key bytes in process memory.
+zeroize = "1"
+
+[features]
+# Exposes the `test_utils` module (a raw in-memory key provider). Off by
+# default so production code cannot reach a plain-memory key by accident.
+test-utils = []
 
 [dev-dependencies]
 tempfile = "3"

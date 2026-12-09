@@ -13,9 +13,10 @@
 #![forbid(unsafe_code)]
 
 use std::path::Path;
+use std::time::Duration;
 
 use opentrail_core::Coord;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use thiserror::Error;
 
 /// Supplies the 32-byte database key that wraps the vault.
@@ -30,28 +31,62 @@ pub trait VaultKeyProvider {
     fn vault_key(&self) -> Result<[u8; 32], VaultError>;
 }
 
-/// A fixed raw-bytes key provider.
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+/// Test/dev-only helpers, hidden by default.
 ///
-/// Intended for tests and local development harnesses only: it keeps the key
-/// in plain memory provided by the caller, which is exactly what the
-/// production platform providers exist to avoid.
-#[derive(Debug, Clone)]
-pub struct RawKeyProvider {
-    key: [u8; 32],
-}
+/// Everything in this module keeps a plain key in process memory, which is
+/// exactly what the production platform providers exist to avoid; it is
+/// compiled out (or hidden behind the opt-in `test-utils` feature) so it
+/// cannot be picked up by accident in production code.
+pub mod test_utils {
+    use super::VaultError;
+    use zeroize::Zeroize;
 
-impl RawKeyProvider {
-    /// Wraps a fixed 32-byte key.
-    pub fn new(key: [u8; 32]) -> RawKeyProvider {
-        RawKeyProvider { key }
+    /// A fixed raw-bytes key provider for tests and local development
+    /// harnesses only.
+    ///
+    /// The key bytes are zeroized when the provider is dropped, and `Debug`
+    /// never prints them.
+    pub struct RawKeyProvider {
+        key: [u8; 32],
+    }
+
+    impl std::fmt::Debug for RawKeyProvider {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            // Never print key material, not even a prefix.
+            f.debug_struct("RawKeyProvider").finish_non_exhaustive()
+        }
+    }
+
+    impl Clone for RawKeyProvider {
+        fn clone(&self) -> RawKeyProvider {
+            RawKeyProvider { key: self.key }
+        }
+    }
+
+    impl Drop for RawKeyProvider {
+        fn drop(&mut self) {
+            self.key.zeroize();
+        }
+    }
+
+    impl RawKeyProvider {
+        /// Wraps a fixed 32-byte key.
+        pub fn new(key: [u8; 32]) -> RawKeyProvider {
+            RawKeyProvider { key }
+        }
+    }
+
+    impl super::VaultKeyProvider for RawKeyProvider {
+        fn vault_key(&self) -> Result<[u8; 32], VaultError> {
+            Ok(self.key)
+        }
     }
 }
 
-impl VaultKeyProvider for RawKeyProvider {
-    fn vault_key(&self) -> Result<[u8; 32], VaultError> {
-        Ok(self.key)
-    }
-}
+#[cfg(any(test, feature = "test-utils"))]
+pub use test_utils::RawKeyProvider;
 
 /// Failures of the vault.
 #[derive(Debug, Error)]
@@ -63,6 +98,17 @@ pub enum VaultError {
     /// file is not a vault at all (SQLCipher reports `SQLITE_NOTADB`).
     #[error("wrong vault key or not an OpenTrail vault file")]
     WrongKey,
+    /// A zero-length vault file already exists. A zero-length file carries no
+    /// key verification data, so it would be "re-created" under whatever key
+    /// this open attempt supplied, silently adopting the wrong key.
+    #[error("a zero-length vault file already exists; refusing to rebuild it under this key")]
+    EmptyVaultFile,
+    /// The vault's schema version is newer than this build understands.
+    #[error("vault schema version {0} is newer than this build understands (max {max}); upgrade the app", max = MIGRATIONS.len())]
+    SchemaTooNew(i64),
+    /// The WAL checkpoint could not complete because the database was busy.
+    #[error("WAL checkpoint did not complete (database busy)")]
+    CheckpointBusy,
     /// Underlying SQLite/SQLCipher error.
     #[error("database error: {0}")]
     Sqlite(#[from] rusqlite::Error),
@@ -101,14 +147,18 @@ pub fn decode_geometry(bytes: &[u8]) -> Result<Vec<Coord>, VaultError> {
     if bytes.len() < 4 {
         return Err(VaultError::Geometry("missing point count".into()));
     }
-    let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-    if bytes.len() != 4 + count * 16 {
+    // Checked arithmetic throughout: a hostile `count` near u32::MAX must
+    // fail with a typed error instead of overflowing (on 32-bit targets
+    // `4 + count * 16` overflows `usize`).
+    let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let needed = u64::from(count) * 16 + 4;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != needed {
         return Err(VaultError::Geometry(format!(
-            "expected {} bytes for {count} points, found {}",
-            4 + count * 16,
+            "expected {needed} bytes for {count} points, found {}",
             bytes.len()
         )));
     }
+    let count = count as usize;
     let mut coords = Vec::with_capacity(count);
     for i in 0..count {
         let o = 4 + i * 16;
@@ -212,6 +262,32 @@ impl std::fmt::Debug for Vault {
     }
 }
 
+/// The outcome of opening a vault.
+#[derive(Debug)]
+pub struct VaultOpened {
+    /// The open vault.
+    pub vault: Vault,
+    /// Whether this call created a new vault file or opened an existing one.
+    pub status: VaultStatus,
+}
+
+/// Whether [`Vault::open`] created a new vault or opened an existing one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultStatus {
+    /// The file did not exist and was created (mode 0600); the vault starts
+    /// empty under the key supplied to this call.
+    Created,
+    /// An existing vault file was opened and its key verified.
+    Opened,
+}
+
+impl std::ops::Deref for VaultOpened {
+    type Target = Vault;
+    fn deref(&self) -> &Vault {
+        &self.vault
+    }
+}
+
 impl Vault {
     /// Opens (or creates) the encrypted vault at `path`.
     ///
@@ -220,11 +296,39 @@ impl Vault {
     /// [`VaultError::WrongKey`], never a panic), enables WAL journalling with
     /// `synchronous = NORMAL` (a good crash/throughput trade-off for a
     /// background recorder), and runs any pending schema migrations.
-    pub fn open(path: &Path, key_provider: &dyn VaultKeyProvider) -> Result<Vault, VaultError> {
+    ///
+    /// The database file is created only when it does not exist, with mode
+    /// 0600. A zero-length existing file is an error
+    /// ([`VaultError::EmptyVaultFile`]) rather than a fresh database: a
+    /// zero-length file carries no key-verification data, so accepting it
+    /// would silently rebuild a lost vault under whatever key this call
+    /// happened to provide. Use [`VaultOpened::status`] to distinguish a
+    /// newly created vault from an opened one.
+    pub fn open(
+        path: &Path,
+        key_provider: &dyn VaultKeyProvider,
+    ) -> Result<VaultOpened, VaultError> {
         let key = key_provider.vault_key()?;
-        let conn = Connection::open(path)?;
+        let created = prepare_vault_file(path)?;
+        // Never let SQLite interpret the path as a URI (`SQLITE_OPEN_URI` is
+        // part of rusqlite's default flags): a path starting with `file:`
+        // would otherwise be parsed as a URI and could redirect the vault
+        // file somewhere else.
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut conn = Connection::open_with_flags(path, flags)?;
         apply_key(&conn, &key)?;
+        // SQLCipher: keep key-derived material out of swappable memory.
+        conn.execute_batch("PRAGMA cipher_memory_security=ON;")?;
         verify_key(&conn)?;
+
+        // Write transactions start with an immediate write lock so a
+        // concurrent writer fails fast into SQLite's busy handler (backed by
+        // an explicit timeout) instead of failing mid-statement with
+        // "database is locked" once a deferred transaction tries to upgrade.
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.set_transaction_behavior(TransactionBehavior::Immediate);
 
         let mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
         if mode != "wal" {
@@ -233,15 +337,28 @@ impl Vault {
         conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
         let vault = Vault { conn };
         vault.migrate()?;
-        Ok(vault)
+        lock_down_permissions(path);
+        Ok(VaultOpened {
+            vault,
+            status: if created {
+                VaultStatus::Created
+            } else {
+                VaultStatus::Opened
+            },
+        })
     }
 
     /// Applies pending schema migrations, one transaction per step, updating
-    /// `user_version` after each committed step.
+    /// `user_version` after each committed step. Fails with
+    /// [`VaultError::SchemaTooNew`] when the file was written by a newer
+    /// build: silently opening a future schema would risk corrupting it.
     fn migrate(&self) -> Result<(), VaultError> {
         let version: i64 = self
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > MIGRATIONS.len() as i64 {
+            return Err(VaultError::SchemaTooNew(version));
+        }
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(version.max(0) as usize) {
             let tx = self.conn.unchecked_transaction()?;
             tx.execute_batch(sql)?;
@@ -362,6 +479,13 @@ impl Vault {
 
     /// Streams the points of a track in `seq` order through `sink`, without
     /// materializing the full track in memory.
+    ///
+    /// Restriction: the sink must not mutate the vault (or open write
+    /// transactions on another connection to the same file) during iteration.
+    /// The statement is streamed through a shared connection, so a write
+    /// interleaved by the sink itself would reset the cursor; concurrent
+    /// writers from *other* connections are safe (SQLite busy handling and
+    /// WAL apply normally, and this read is not in a transaction).
     pub fn for_each_track_point(
         &self,
         track_id: i64,
@@ -458,10 +582,18 @@ impl Vault {
     }
 
     /// Runs a WAL checkpoint. Useful before copying or backing up the vault
-    /// file.
+    /// file. Reports an error when the checkpoint could not complete (the
+    /// database was busy with an active reader/writer), rather than
+    /// pretending it did.
     pub fn checkpoint(&self) -> Result<(), VaultError> {
-        self.conn
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        // PRAGMA wal_checkpoint(TRUNCATE) returns (busy, log_frames,
+        // checkpointed_frames); `busy` is 0 exactly when the checkpoint ran.
+        let busy: i64 = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| r.get(0))?;
+        if busy != 0 {
+            return Err(VaultError::CheckpointBusy);
+        }
         Ok(())
     }
 
@@ -476,6 +608,71 @@ impl Vault {
             .is_some())
     }
 }
+
+/// Creates the vault file if it does not exist (mode 0600 on Unix) and
+/// rejects an existing zero-length file. Returns whether the file was
+/// created by this call.
+fn prepare_vault_file(path: &Path) -> Result<bool, VaultError> {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            if meta.len() == 0 {
+                Err(VaultError::EmptyVaultFile)
+            } else {
+                Ok(false)
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Create the file ourselves so its mode is 0600 regardless of the
+            // process umask; SQLCipher otherwise creates it lazily with
+            // default permissions.
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(path) {
+                Ok(_) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Another thread/process created it in the window since
+                    // the metadata check; treat it like the existing case.
+                    let meta = std::fs::metadata(path)?;
+                    if meta.len() == 0 {
+                        Err(VaultError::EmptyVaultFile)
+                    } else {
+                        Ok(false)
+                    }
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Best-effort 0600 on the database file and its `-wal`/`-shm` sidecars
+/// (the sidecars are created by SQLite, so their permissions can only be
+/// narrowed after they exist; a file created later by SQLite inherits the
+/// process umask, which the platform layer should set to 077 for this app).
+#[cfg(unix)]
+fn lock_down_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    for suffix in ["-wal", "-shm"] {
+        if let Some(name) = path.file_name() {
+            let mut sidecar: std::ffi::OsString = name.to_os_string();
+            sidecar.push(suffix);
+            let sidecar_path = path.with_file_name(sidecar);
+            let _ = std::fs::set_permissions(&sidecar_path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+/// No-op on platforms without Unix file modes (iOS/Android use sandboxed
+/// app directories where file creation mode is enforced by the OS).
+#[cfg(not(unix))]
+fn lock_down_permissions(_path: &Path) {}
 
 /// Applies the SQLCipher raw key (`PRAGMA key = "x'<hex>'"`) as the very
 /// first statement on the connection.
@@ -570,7 +767,6 @@ mod tests {
     fn provider(key: &[u8; 32]) -> RawKeyProvider {
         RawKeyProvider::new(*key)
     }
-
     fn pt(lat: f64, lon: f64, ele: f64, elapsed: f64) -> NewTrackPoint {
         NewTrackPoint {
             lat,
@@ -591,7 +787,7 @@ mod tests {
 
     fn open(dir: &TempDir, key: &[u8; 32]) -> Vault {
         let path = dir.path().join("vault.db");
-        Vault::open(&path, &provider(key)).expect("open")
+        Vault::open(&path, &provider(key)).expect("open").vault
     }
 
     #[test]
@@ -880,5 +1076,147 @@ mod tests {
             decode_geometry(&oversized),
             Err(VaultError::Geometry(_))
         ));
+
+        // A hostile point count near u32::MAX must not overflow the byte
+        // arithmetic (checked on all targets).
+        let hostile: Vec<u8> = [u32::MAX.to_le_bytes().as_slice(), &[0u8; 4]].concat();
+        assert!(matches!(
+            decode_geometry(&hostile),
+            Err(VaultError::Geometry(_))
+        ));
+    }
+
+    #[test]
+    fn new_vault_reports_created_status_and_reopen_reports_opened() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vault.db");
+        let opened = Vault::open(&path, &provider(&KEY_A)).expect("create");
+        assert_eq!(opened.status, VaultStatus::Created);
+        drop(opened);
+
+        let reopened = Vault::open(&path, &provider(&KEY_A)).expect("reopen");
+        assert_eq!(reopened.status, VaultStatus::Opened);
+    }
+
+    #[test]
+    fn zero_length_vault_file_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vault.db");
+        std::fs::write(&path, []).expect("truncate");
+        let err = Vault::open(&path, &provider(&KEY_A)).expect_err("must fail");
+        assert!(
+            matches!(err, VaultError::EmptyVaultFile),
+            "got {err:?} instead of EmptyVaultFile"
+        );
+        // The zero-length file is left untouched rather than "repaired" by
+        // building a fresh vault under this call's key.
+        assert_eq!(std::fs::metadata(&path).expect("meta").len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_database_file_is_created_with_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vault.db");
+        let vault = Vault::open(&path, &provider(&KEY_A)).expect("create");
+        vault.set_metadata("x", "y").expect("write");
+        let mode = std::fs::metadata(&path).expect("meta").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "vault file mode");
+    }
+
+    #[test]
+    fn schema_newer_than_code_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vault.db");
+        {
+            let vault = Vault::open(&path, &provider(&KEY_A)).expect("create");
+            vault
+                .conn
+                .pragma_update(None, "user_version", MIGRATIONS.len() as i64 + 3)
+                .expect("set future version");
+        }
+        let err = Vault::open(&path, &provider(&KEY_A)).expect_err("must fail");
+        assert!(
+            matches!(err, VaultError::SchemaTooNew(_)),
+            "got {err:?} instead of SchemaTooNew"
+        );
+    }
+
+    #[test]
+    fn checkpoint_reports_busy_instead_of_false_success() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vault.db");
+        let first = Vault::open(&path, &provider(&KEY_A)).expect("first");
+        first
+            .insert_track("Busy", 1, &three_points())
+            .expect("track");
+
+        // A second connection holding an open read transaction blocks a
+        // TRUNCATE checkpoint, which must surface as an error.
+        let second = Vault::open(&path, &provider(&KEY_A)).expect("second");
+        let read_tx = second.conn.unchecked_transaction().expect("read tx");
+        let _ = read_tx.query_row("SELECT count(*) FROM tracks", [], |r| r.get::<_, i64>(0));
+
+        let err = first.checkpoint().expect_err("checkpoint must fail");
+        assert!(
+            matches!(err, VaultError::CheckpointBusy),
+            "got {err:?} instead of CheckpointBusy"
+        );
+        drop(read_tx);
+        // Once the reader is gone, the checkpoint succeeds.
+        first.checkpoint().expect("checkpoint");
+    }
+
+    #[test]
+    fn concurrent_writer_waits_instead_of_failing_instantly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vault.db");
+        let holder = Vault::open(&path, &provider(&KEY_A)).expect("first");
+        holder
+            .insert_track("Held", 1, &three_points())
+            .expect("track");
+
+        // A second connection holds the write lock inside an immediate
+        // transaction; the holder's own write must wait for it instead of
+        // failing after a fraction of a millisecond.
+        let contender = Vault::open(&path, &provider(&KEY_A)).expect("second");
+        let held = contender.conn.unchecked_transaction().expect("tx");
+        held.execute(
+            "INSERT INTO metadata (key, value) VALUES ('held', 'yes')",
+            [],
+        )
+        .expect("hold write lock");
+
+        // Shorten the contender's busy timeout so this test stays quick;
+        // production opens with a 5 s timeout.
+        contender
+            .conn
+            .busy_timeout(Duration::from_millis(300))
+            .expect("timeout");
+        let started = std::time::Instant::now();
+        let outcome = holder.set_metadata("contender", "yes");
+        let elapsed = started.elapsed();
+        assert!(outcome.is_err(), "the lock is still held");
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "the write should have waited for the lock, took {elapsed:?}"
+        );
+
+        // Once the lock holder commits, the same write succeeds.
+        drop(held);
+        holder
+            .set_metadata("contender", "yes")
+            .expect("write after lock released");
+    }
+
+    #[test]
+    fn raw_key_provider_debug_never_prints_key_bytes() {
+        let key = [0xAB; 32];
+        let provider = provider(&key);
+        let printed = format!("{provider:?}");
+        assert!(!printed.contains("ab"), "debug leaked key: {printed}");
+        assert!(!printed.contains("171"), "debug leaked key: {printed}");
+        assert!(printed.contains("RawKeyProvider"));
     }
 }
