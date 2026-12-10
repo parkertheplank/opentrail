@@ -157,6 +157,107 @@ fn keygen_sign_verify_round_trip() {
     fs::remove_dir_all(&dir).ok();
 }
 
+/// End-to-end through the *real* pipeline binary: `keygen` → `sign-manifest`
+/// → the core's FFI verifier, with the freshly generated key pinned through
+/// the test seam. The `core` unit tests already cover pinned-accepts /
+/// other-key-rejects / unset-fails-closed with in-process keys; this adds
+/// the missing case of a manifest produced by the actual CLI. Signing with
+/// the *release* key itself cannot be tested in CI — the release private
+/// key never leaves `~/.config/opentrail/keys` and must never be copied
+/// into the repo — so CI only ever exercises test keys.
+#[test]
+fn keygen_sign_manifest_then_ffi_verifier() {
+    let dir = unique_tmp("ffi-e2e");
+    let (code, _stdout, stderr) = run(&["keygen", "--out-dir", dir.to_str().unwrap()]);
+    assert_eq!(code, 0, "keygen failed: {stderr}");
+
+    let packs_dir = dir.join("packs");
+    fs::create_dir_all(&packs_dir).unwrap();
+    fs::write(packs_dir.join("test-trails.otg"), fixture_otg_bytes()).unwrap();
+
+    let manifest_path = dir.join("manifest.json");
+    let (code, _stdout, stderr) = run(&[
+        "sign-manifest",
+        "--packs-dir",
+        packs_dir.to_str().unwrap(),
+        "--region",
+        "test-region",
+        "--mirror",
+        "https://mirror.example.com/opentrail",
+        "--private-key",
+        dir.join("opentrail-signing-key").to_str().unwrap(),
+        "--output",
+        manifest_path.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "sign-manifest failed: {stderr}");
+
+    let signed: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap())
+            .expect("manifest.json parses");
+    let pinned_public = signed["public_key"].as_str().unwrap().to_string();
+    let signature = signed["signature"].as_str().unwrap().to_string();
+    // Re-serialize through the typed struct to reproduce the exact canonical
+    // payload the pipeline signed (struct field order, no whitespace).
+    let manifest: opentrail_core::manifest::PackManifest =
+        serde_json::from_value(signed["manifest"].clone()).expect("manifest value");
+    let manifest_json = serde_json::to_string(&manifest).expect("canonical manifest json");
+
+    // Pin the key the pipeline just generated and verify through the FFI API.
+    opentrail_core::manifest::set_release_key_for_test(Some(pinned_public));
+    let good =
+        opentrail_core::ffi_api::verify_signed_manifest(manifest_json.clone(), signature.clone())
+            .expect("no hard error");
+    assert!(
+        good.ok,
+        "pipeline-signed manifest must verify: {}",
+        good.reason
+    );
+
+    // A manifest signed by a *different* key must be rejected by the same
+    // pinned build.
+    let other_dir = dir.join("other");
+    let (code, _stdout, stderr) = run(&["keygen", "--out-dir", other_dir.to_str().unwrap()]);
+    assert_eq!(code, 0, "second keygen failed: {stderr}");
+    let forged_path = dir.join("forged.json");
+    let (code, _stdout, stderr) = run(&[
+        "sign-manifest",
+        "--packs-dir",
+        packs_dir.to_str().unwrap(),
+        "--region",
+        "test-region",
+        "--mirror",
+        "https://mirror.example.com/opentrail",
+        "--private-key",
+        other_dir.join("opentrail-signing-key").to_str().unwrap(),
+        "--output",
+        forged_path.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "second sign-manifest failed: {stderr}");
+    let forged: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&forged_path).unwrap()).expect("forged.json");
+    let bad = opentrail_core::ffi_api::verify_signed_manifest(
+        serde_json::to_string(
+            &serde_json::from_value::<opentrail_core::manifest::PackManifest>(
+                forged["manifest"].clone(),
+            )
+            .expect("forged manifest value"),
+        )
+        .expect("canonical forged json"),
+        forged["signature"].as_str().unwrap().to_string(),
+    )
+    .expect("no hard error");
+    assert!(
+        !bad.ok,
+        "other-key manifest must be rejected: {}",
+        bad.reason
+    );
+
+    // Leave the seam clean; nothing else in this binary relies on it.
+    opentrail_core::manifest::set_release_key_for_test(None);
+
+    fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn build_otg_prune_islands_flag() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

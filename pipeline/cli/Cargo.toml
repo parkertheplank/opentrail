@@ -24,3 +24,8 @@ geo = "0.34"
 tiff = "0.11"
 png = "0.18"
 pmtiles = { version = "0.28", default-features = false, features = ["write"] }
+
+[dev-dependencies]
+# The test seam lets integration tests pin a freshly generated key against
+# the FFI verifier; never enabled for release builds of the core.
+opentrail-core = { path = "../../core/opentrail-core", features = ["release-key-test-seam"] }

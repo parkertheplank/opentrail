@@ -55,6 +55,19 @@ pipeline/out/
 .env.*
 !.env.example
 
+# --- Map-pack signing keys (NEVER commit the private half) ---
+# The release signing keypair lives outside the repo at
+# ~/.config/opentrail/keys/. These patterns catch a key accidentally
+# copied into the working tree.
+opentrail-signing-key*
+*.pem
+*.key
+id_ed25519*
+id_rsa*
+id_ecdsa*
+# Whole-user-config copies (e.g. ~/.config/opentrail dropped in by mistake)
+.config/
+
 # --- OS / editor ---
 .DS_Store
 Thumbs.db

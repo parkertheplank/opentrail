@@ -20,3 +20,9 @@ hex = "0.4"
 thiserror = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 getrandom = "0.4"
+
+[features]
+# Exposes `set_release_key_for_test` outside the crate so the pipeline
+# integration tests can pin a freshly generated key against the FFI
+# verifier. Must never be enabled for release builds.
+release-key-test-seam = []

@@ -739,23 +739,37 @@ mod tests {
     }
 
     #[test]
-    fn verify_signed_manifest_fails_closed_without_release_key() {
+    fn verify_signed_manifest_rejects_unknown_keys_and_malformed_pinned_key() {
         let _guard = RELEASE_KEY_TEST_LOCK.lock().unwrap();
         let signing_key = generate_signing_key().expect("key");
         let signed = sign_manifest(sample_manifest(), &signing_key).expect("sign");
         let manifest_json = serde_json::to_string(&signed.manifest).expect("serialize manifest");
 
-        // No release key configured (development build): even a correctly
-        // signed manifest must fail, with a clear reason.
+        // The release key is now compiled in (see
+        // `manifest::RELEASE_PUBLIC_KEY_HEX`), so the old "no release key
+        // compiled in" scenario can no longer occur while it stays pinned.
+        // What must still fail closed:
+        //
+        // 1. A manifest signed by an unknown key against the real pinned
+        //    release key (the shipped app's behavior for attacker-signed
+        //    manifests).
         crate::manifest::set_release_key_for_test(None);
-        let outcome =
-            verify_signed_manifest(manifest_json, signed.signature.clone()).expect("no hard error");
-        assert!(!outcome.ok, "must fail closed");
+        let outcome = verify_signed_manifest(manifest_json.clone(), signed.signature.clone())
+            .expect("no hard error");
+        assert!(!outcome.ok, "unknown signer must be rejected (fail closed)");
         assert!(
-            outcome.reason.contains("release public key"),
-            "reason must explain the missing release key: {}",
+            outcome.reason.contains("verification failed"),
+            "reason must explain the rejection: {}",
             outcome.reason
         );
+
+        // 2. A malformed compiled-in key hex: verification must report a
+        //    clean failure, never panic or accept.
+        crate::manifest::set_release_key_for_test(Some("not-hex".into()));
+        let outcome =
+            verify_signed_manifest(manifest_json, signed.signature).expect("no hard error");
+        assert!(!outcome.ok, "malformed pinned key must fail closed");
+        crate::manifest::set_release_key_for_test(None);
     }
 
     #[test]
