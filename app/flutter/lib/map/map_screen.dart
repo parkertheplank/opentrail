@@ -95,6 +95,23 @@ Future<PackBadgeState> readPackBadgeState(PackStore? store) async {
   }
 }
 
+/// Builds the embedded map widget for the given style URL.
+///
+/// Injectable so widget tests can substitute a stub (the platform view
+/// cannot render inside the flutter_test binding) and observe the style
+/// string across rebuilds; production uses the default MapLibre widget.
+typedef MapWidgetBuilder = Widget Function(String styleUrl);
+
+/// Key of the embedded map slot. Constant across every build so the map's
+/// element (and with it the native map view and its in-flight tile
+/// requests) survives screen rebuilds; tests use it to assert the map is
+/// never remounted.
+const Key kMapWidgetKey = ValueKey('opentrail-map');
+
+/// How long the map may take to report a loaded style before the screen
+/// shows "map could not be loaded" instead of an unexplained blank map.
+const Duration kStyleLoadWatchdogTimeout = Duration(seconds: 10);
+
 /// Opens the offline trail catalog for the map screen. Production supplies
 /// the real repository when the catalog pack is installed; tests inject a
 /// factory over a test database.
@@ -118,6 +135,7 @@ class MapScreen extends StatefulWidget {
     super.key,
     this.packContextFuture,
     this.catalogRepositoryFactory,
+    this.mapBuilder,
   });
 
   /// Resolves the app pack context (pack store, saved routes). Null in
@@ -127,6 +145,11 @@ class MapScreen extends StatefulWidget {
 
   /// Opens the offline trail catalog.
   final TrailCatalogRepositoryFactory? catalogRepositoryFactory;
+
+  /// Builds the embedded map widget; defaults to the real MapLibre widget.
+  /// Tests inject a stub because platform views cannot render in the test
+  /// binding, and use it to observe the style string across rebuilds.
+  final MapWidgetBuilder? mapBuilder;
 
   @override
   State<MapScreen> createState() => _MapScreenState();
@@ -149,6 +172,14 @@ class _MapScreenState extends State<MapScreen> {
   MapLibreMapController? _mapController;
   List<Line> _activeRouteLines = const [];
   bool _catalogOpen = false;
+
+  /// True when no style-loaded callback arrived within
+  /// [kStyleLoadWatchdogTimeout] of the map being created or its style
+  /// changing — the plugin (maplibre_gl 0.22) has no style-error callback,
+  /// so this is the only honest way to report a failed style load instead
+  /// of leaving an unexplained blank map area.
+  bool _styleLoadFailed = false;
+  Timer? _styleLoadWatchdog;
   final LandRegulationsRepository _landRegulationsRepository =
       LandRegulationsRepository();
 
@@ -177,6 +208,27 @@ class _MapScreenState extends State<MapScreen> {
   void initState() {
     super.initState();
     _loadPackContext();
+    _startStyleLoadWatchdog();
+  }
+
+  @override
+  void dispose() {
+    _styleLoadWatchdog?.cancel();
+    super.dispose();
+  }
+
+  /// Arms the style-load watchdog for the current (or upcoming) style.
+  void _startStyleLoadWatchdog() {
+    _styleLoadWatchdog?.cancel();
+    _styleLoadWatchdog =
+        Timer(kStyleLoadWatchdogTimeout, _onStyleLoadWatchdogFired);
+  }
+
+  void _onStyleLoadWatchdogFired() {
+    _styleLoadWatchdog = null;
+    if (mounted && !_styleLoadFailed) {
+      setState(() => _styleLoadFailed = true);
+    }
   }
 
   Future<void> _loadPackContext() async {
@@ -228,6 +280,27 @@ class _MapScreenState extends State<MapScreen> {
       return;
     }
     setState(() => _styleIndex = index);
+    // The style is being switched; if the new style never loads, the
+    // watchdog reports it instead of leaving a blank map.
+    _startStyleLoadWatchdog();
+  }
+
+  /// Status line shown over the map.
+  ///
+  /// Either a failed style load ("check your connection") or, while the
+  /// MapLibre demo basemap is in use, an honest note that it only carries
+  /// country-level data: the demo tileset stops at zoom 6, so at trail
+  /// zooms it renders as one flat land color and the user must not mistake
+  /// that for a broken map or a working offline basemap.
+  String? get _mapStatusMessage {
+    if (_styleLoadFailed) {
+      return 'Map could not be loaded. Check your connection and retry.';
+    }
+    if (_styleOptions[_styleIndex].styleUrl == kTopoStyleUrl) {
+      return 'Demo basemap: country-level detail only. Offline map packs '
+          'will add trail detail.';
+    }
+    return null;
   }
 
   /// Adds the public-lands PMTiles source and its fill and outline layers
@@ -272,6 +345,31 @@ class _MapScreenState extends State<MapScreen> {
 
   void _onMapCreated(MapLibreMapController controller) {
     _mapController = controller;
+  }
+
+  /// The production map widget. The style string comes only from the
+  /// [MapStyleOption] table (a fixed constant per option), so rebuilds of
+  /// the screen never re-set the style, which would cancel in-flight
+  /// requests and restart tile loading.
+  Widget _buildEmbeddedMap(String styleUrl) {
+    return MapLibreMap(
+      styleString: styleUrl,
+      initialCameraPosition: _kInitialCamera,
+      myLocationEnabled: false,
+      onMapCreated: _onMapCreated,
+      onStyleLoadedCallback: _onStyleLoaded,
+      onMapClick: (point, latLng) => _onMapTap(latLng),
+    );
+  }
+
+  void _onStyleLoaded() {
+    _styleLoadWatchdog?.cancel();
+    _styleLoadWatchdog = null;
+    if (mounted && _styleLoadFailed) {
+      setState(() => _styleLoadFailed = false);
+    }
+    final controller = _mapController;
+    if (controller != null) _installLandsOverlay(controller);
   }
 
   /// Map tap: inspect public land under the point (§3.4).
@@ -383,19 +481,18 @@ class _MapScreenState extends State<MapScreen> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final options = _styleOptions;
+    final buildMap = widget.mapBuilder ?? _buildEmbeddedMap;
+    final statusMessage = _mapStatusMessage;
     return Scaffold(
       body: Stack(
         children: [
-          MapLibreMap(
-            styleString: options[_styleIndex].styleUrl,
-            initialCameraPosition: _kInitialCamera,
-            myLocationEnabled: false,
-            onMapCreated: _onMapCreated,
-            onStyleLoadedCallback: () {
-              final controller = _mapController;
-              if (controller != null) _installLandsOverlay(controller);
-            },
-            onMapClick: (point, latLng) => _onMapTap(latLng),
+          // The key keeps the map's element — and with it the native map
+          // view and its in-flight requests — alive across rebuilds; the
+          // style string is a fixed constant per option, so no rebuild ever
+          // re-sets the style.
+          KeyedSubtree(
+            key: kMapWidgetKey,
+            child: buildMap(options[_styleIndex].styleUrl),
           ),
           SafeArea(
             child: Column(
@@ -437,6 +534,23 @@ class _MapScreenState extends State<MapScreen> {
                     ),
                   ),
                 ),
+                if (statusMessage != null)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+                    child: Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: theme.colorScheme.surface.withValues(alpha: 0.9),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Text(
+                        statusMessage,
+                        style: theme.textTheme.labelSmall,
+                      ),
+                    ),
+                  ),
                 Padding(
                   padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
                   child: Wrap(
