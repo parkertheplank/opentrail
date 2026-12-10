@@ -39,57 +39,66 @@
 # renamed) before the file reaches this script.
 #
 # Tippecanoe can only *include* properties, not rename them, so raw PAD-US
-# GeoJSON must be renamed to the app's property names first. PAD-US column
-# mapping:
+# GeoJSON must be renamed to the app's property names first.
 #
-#   PAD-US column   ->  app property   notes
-#   Unit_Nm         ->  unit_name     the unit name shown on tap
-#   P_ID            ->  unit_id       source unit id (kept for provenance)
-#   Mang_Typ        ->  mgrs_type     manager type (an agency key the app reads)
-#   Mang_Nm         ->  agency        manager name; normalize values to the
-#                                     ruleset agency ids (`usfs`, `blm`, `nps`,
-#                                     ...) so tap lookups match
-#   Own_Typ         ->  own_type      owner type (an agency key the app reads)
-#   Own_Nm          ->  (drop)        not read by the app
-#   GAP_Sts         ->  gap_status    kept for future use
+# PAD-US 4.1 column mapping (also accept PAD-US 3.0 names `Unit_Nm/Mang_*`):
 #
-# Example rename with jq before feeding the script. `agency` starts as
-# PAD-US's full manager names ("U.S. Forest Service", ...) and the value
-# mapping below normalizes them to the ruleset agency ids; anything the
-# mapping does not recognize falls through unchanged, which the app's tap
-# lookup will then not match — check the output for unmapped values:
+#   PAD-US 4.1 column  -> app property   notes
+#   Unit_Nm            -> unit_name      the unit name shown on tap
+#   P_ID / PADUS_ID    -> unit_id        source unit id (kept for provenance)
+#   Mang_Type          -> mgrs_type      manager type code (USFS/NPS/BLM/...)
+#   Mang_Name          -> manager        manager name (kept for display/debug)
+#   Own_Type           -> own_type       owner type
+#   Des_Tp             -> des_tp         designation type; WA = wilderness
+#   Loc_Mang           -> loc_mang       local manager (counties/cities)
+#
+# The `agency` property MUST be a ruleset agency id (not a raw PAD-US name).
+# Map PAD-US 4.1 manager type codes (`Mang_Type`) to ruleset ids:
+#   USFS -> usfs (or usfs-wilderness when Des_Tp == "WA")
+#   NPS  -> nps
+#   BLM  -> blm
+#   SPR  -> state-parks (state park/rec; closest existing id)
+#   SFW  -> state-parks (state fish & wildlife; closest existing id)
+#   CNTY -> city-county-open-space
+#   CITY -> city-county-open-space
+#   REG  -> city-county-open-space (regional/local district; closest existing)
+#   NGO  -> city-county-open-space (local land trust preserve; closest existing)
+#   PVT  -> NO_SENSIBLE_MATCH (private; do not emit as public agency)
+#   SLB  -> NO_SENSIBLE_MATCH (state land board; not park/open-space ruleset)
+#   TRIB -> NO_SENSIBLE_MATCH (tribal; not in ruleset)
+#
+# Any code not mapped above falls through unchanged and will not match tap
+# rules; report unmapped values.
+#
+# Example PAD-US 4.1 normalize with jq (produces `agency` + keeps unit_name):
 #
 #   jq -c '.features |= map(.properties |= (
-#         with_entries(
-#           .key |= ({
-#             "Unit_Nm": "unit_name",
-#             "P_ID":    "unit_id",
-#             "Mang_Typ": "mgrs_type",
-#             "Mang_Nm": "agency",
-#             "Own_Typ": "own_type",
-#             "GAP_Sts": "gap_status"
-#           }[.] // .))
-#         | .agency |= (
-#             if   (. | ascii_downcase) | test("blm|bureau of land") then "blm"
-#             elif (. | ascii_downcase) | test("forest service|usfs") then "usfs"
-#             elif (. | ascii_downcase) | test("wilderness") then "usfs-wilderness"
-#             elif (. | ascii_downcase) | test("national park") then "nps"
-#             elif (. | ascii_downcase)
-#                  | test("state park|parks and wildlife|natural resources")
-#             then "state-parks"
-#             elif (. | ascii_downcase) | test("county|city|town|regional|open space")
-#             then "city-county-open-space"
-#             else . end)))' pad-us.geojson > pad-us-normalized.geojson
-#   ./pipeline/scripts/build_lands.sh --input pad-us-normalized.geojson \
+#         . as $p
+#         | {
+#             unit_name: ($p.Unit_Nm // $p.unit_name // ""),
+#             unit_id:   ($p.P_ID // $p.PADUS_ID // ""),
+#             mgrs_type: ($p.Mang_Type // $p.Mang_Typ // ""),
+#             manager:   ($p.Mang_Name // $p.Mang_Nm // ""),
+#             own_type:  ($p.Own_Type // $p.Own_Typ // ""),
+#             des_tp:    ($p.Des_Tp // ""),
+#             loc_mang:  ($p.Loc_Mang // ""),
+#             agency: (
+#               if (($p.Des_Tp // "") == "WA") then "usfs-wilderness"
+#               else (($p.Mang_Type // $p.Mang_Typ // "") as $t |
+#                 if   $t == "USFS" then "usfs"
+#                 elif $t == "NPS"  then "nps"
+#                 elif $t == "BLM"  then "blm"
+#                 elif $t == "SPR" or $t == "SFW" then "state-parks"
+#                 elif $t == "CNTY" or $t == "CITY" or $t == "REG" or $t == "NGO" then "city-county-open-space"
+#                 else $t end)
+#               end)
+#           }))' padus41.geojson > padus41-normalized.geojson
+#   ./pipeline/scripts/build_lands.sh --input padus41-normalized.geojson \
 #       --output out/lands.pmtiles
 #
-# (Inside a jq update `.key |= f`, `f`'s input is the old key string, so
-# the rename table is indexed with `.` itself — `table[.] // .`.)
-#   ./pipeline/scripts/build_lands.sh --input pad-us-normalized.geojson \
-#       --output out/lands.pmtiles
-#
-# (For shapefile inputs, do the equivalent with `ogr2ogr -update -sql
-# "SELECT Unit_Nm AS unit_name, ..."`, then convert to GeoJSON.)
+# (For shapefile inputs, do the equivalent with ogr2ogr SQL selecting
+# `Unit_Nm AS unit_name, Mang_Type AS mgrs_type, Mang_Name AS manager, ...`
+# then normalize `agency` with a small script before Tippecanoe.)
 
 set -euo pipefail
 

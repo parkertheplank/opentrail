@@ -21,7 +21,13 @@ pack manifests.
 ### Stage 2 — vector basemap (`base.pmtiles`)
 
 ```sh
+# Full-region (defaults: minzoom 0, maxzoom 12)
 ./pipeline/scripts/build_base.sh --input region.osm.pbf --output out/base.pmtiles
+
+# Bounded build (Planetiler bounds order: minLon,minLat,maxLon,maxLat)
+./pipeline/scripts/build_base.sh \
+  --input colorado-latest.osm.pbf --output out/base.pmtiles \
+  --minzoom 0 --maxzoom 14 --bounds=-106.05,39.85,-104.98,40.65
 ```
 
 Runs the [Planetiler Docker image](https://ghcr.io/onthegomap/planetiler)
@@ -45,7 +51,7 @@ The profile is OSM-only: it downloads nothing else. **Contour lines are not
 part of the vector basemap** — terrain is rendered from the separate Terrarium
 `dem.pmtiles` pack (hillshade / 3D terrain in MapLibre), which supersedes
 vector contours. Standard CLI flags only: `--schema`, `--osm_path`, `--output`,
-`--min-zoom`, `--max-zoom`.
+`--minzoom`, `--maxzoom`, and optional `--bounds` (minLon,minLat,maxLon,maxLat).
 
 ### Stage 3 — public lands (`lands.pmtiles`)
 

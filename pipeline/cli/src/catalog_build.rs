@@ -169,6 +169,7 @@ pub fn build_catalog(
     input: &Path,
     output: &Path,
     min_distance_m: f64,
+    bbox: Option<opentrail_core::BoundingBox>,
 ) -> CatalogResult<CatalogStats> {
     let relations = collect_relations(input)?;
     let stats_start = CatalogStats {
@@ -250,6 +251,15 @@ pub fn build_catalog(
             if distance_m < min_distance_m {
                 stats.skipped_too_short += 1;
                 continue;
+            }
+            if let Some(bbox) = bbox {
+                let intersects = points
+                    .iter()
+                    .any(|&(lat, lon)| bbox.contains(opentrail_core::Coord { lat, lon }))
+                    || polyline_crosses_bbox(&points, bbox);
+                if !intersects {
+                    continue;
+                }
             }
             let name = tag(&relation.tags, "name").map(str::to_owned);
             let ref_ = tag(&relation.tags, "ref").map(str::to_owned);
@@ -503,6 +513,27 @@ fn split_into_polylines(
 
 /// A polyline is a loop when its first and last points are the same node
 /// (within half a meter, to absorb float noise).
+/// Conservative bbox intersection: true if any segment's bounding box intersects `bbox`.
+/// Used alongside point-in-bbox to keep whole polylines that cross the box.
+fn polyline_crosses_bbox(points: &[(f64, f64)], bbox: opentrail_core::BoundingBox) -> bool {
+    for pair in points.windows(2) {
+        let (a_lat, a_lon) = pair[0];
+        let (b_lat, b_lon) = pair[1];
+        let min_lat = a_lat.min(b_lat);
+        let max_lat = a_lat.max(b_lat);
+        let min_lon = a_lon.min(b_lon);
+        let max_lon = a_lon.max(b_lon);
+        let intersects = !(max_lat < bbox.min_lat
+            || min_lat > bbox.max_lat
+            || max_lon < bbox.min_lon
+            || min_lon > bbox.max_lon);
+        if intersects {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_loop(points: &[(f64, f64)]) -> bool {
     if points.len() < 2 {
         return false;
