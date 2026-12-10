@@ -10,7 +10,7 @@ OpenTrail is an open-source, **100% free (zero paywalled features, forever)**, p
 
 Core goals, in priority order:
 
-1. **Free forever.** Every feature is free. No paywalls, no feature tiers. Donations only (see §7).
+1. **Free forever.** Every feature is free. No paywalls, no feature tiers. Donations only (see §8).
 2. **Privacy-first.** Location data never leaves the device unless the user explicitly publishes something. No analytics, no telemetry, no ad SDKs, no account required.
 3. **Offline-first.** Maps, routes, terrain, regulations, weather, and navigation all work with the phone in airplane mode. Network is an enhancement, never a requirement.
 4. **Trustworthy outdoors data.** Public-land boundaries and regulations, weather, snow depth, radar, satellite imagery, and sun/ridge-shadow timing — from authoritative public sources.
@@ -31,7 +31,7 @@ The user-facing app is **Flutter**, rendering maps with **MapLibre Native** (BSD
 Background tracking and turn navigation are the two things Flutter cannot do reliably while the screen is off, so they live in a thin native bridge:
 
 - **iOS — Swift:** `CLLocationManager` (background location updates) + `CoreMotion` (barometer, accelerometer, step detection), with background-mode entitlements for location/processing.
-- **Android — Kotlin:** `ForegroundService` with type `location` (a mandatory, visible notification) + `FusedLocationProviderClient` + `SensorManager`, hardened against OEM background-killer behavior (§9).
+- **Android — Kotlin:** `ForegroundService` with type `location` (a mandatory, visible notification) + `FusedLocationProviderClient` + `SensorManager`, hardened against OEM background-killer behavior (§10).
 
 This bridge is integrated with **Ferrostar** (Stadia Maps, BSD-3-Clause) — a Rust turn-by-turn navigation core with first-party Swift and Kotlin UniFFI bindings. While the Flutter UI sleeps with the screen off, the native layer alone handles: background location tracking, route snapping, off-route detection with hysteresis, and junction/turn voice/vibration alerts. Ferrostar's Rust core (`valhalla`-compatible route consumption, snap-to-route) runs identically on both platforms.
 
@@ -74,7 +74,7 @@ A single Rust workspace crate shared by iOS, Android, and the desktop build pipe
 
 | Concern | Crate(s) | Notes |
 |---|---|---|
-| Trail-graph offline routing / snapping | `fast_paths` + `rstar` | Contraction-hierarchy routing over an offline trail graph; R-tree for nearest-edge snapping. Hidden behind a swappable `TrailRouter` trait (§9). |
+| Trail-graph offline routing / snapping | `fast_paths` + `rstar` | Contraction-hierarchy routing over an offline trail graph; R-tree for nearest-edge snapping. Hidden behind a swappable `TrailRouter` trait (§10). |
 | Geometry | `geo` | Distance, haversine, buffering, simplification. |
 | GPX / GeoJSON I/O | `gpx` | Parsing and writing with strict sanitization (§6). |
 | PMTiles reads | `pmtiles` | Zero-copy local tile reads for DEM and vector packs. |
@@ -259,7 +259,34 @@ Adversaries: commercial trackers (via SDKs — none are included), network obser
 
 ---
 
-## 7. App Store-Compliant Donation / Support Model
+## 7. Key management
+
+Four different keys are involved in building and shipping OpenTrail. Only the first one exists today.
+
+**1. Map-pack signing key (Ed25519).** What it protects: the authenticity of every distributed map pack. The `manifest.json` shipped with each pack carries an Ed25519 signature; the app refuses packs whose manifest doesn't verify against the public key compiled into `opentrail-core` (`RELEASE_PUBLIC_KEY_HEX`). The **public** half (`opentrail-signing-key.pub`) is committed to the repo and safe to share; the **private** half (`opentrail-signing-key`) lives at `~/.config/opentrail/keys/` (mode 0600, directory 0700) and only you, on the signing machine, ever needs it. Create it with `opentrail-pipeline keygen --out-dir ~/.config/opentrail/keys/`. Rules:
+
+- Keep an **offline backup** of the private key (e.g. an encrypted USB stick in a drawer). If the signing machine dies, the key is unrecoverable from anywhere else.
+- **Never commit it, paste it into chat, email, or logs.** Only the `.pub` file belongs in the repo. CI signs nothing.
+- **If it is lost:** existing app installs can no longer receive map-pack updates — a new app release with a new key is required. Old packs stay usable; new packs can't be trusted by old builds.
+- **To rotate:** generate a new pair with `keygen`, replace `RELEASE_PUBLIC_KEY_HEX` in `core/opentrail-core/src/manifest.rs`, publish the new app release, and only then start signing packs with the new private key. Never sign with a key no shipped app knows about.
+
+**2. Per-device vault key.** Protects personal location data at rest (SQLCipher AES-256). Generated on the phone, stored in the Android Keystore / iOS Keychain (hardware-backed where available), non-exportable — it never leaves the device and no one, including you, can recover a user's vault. Nothing to manage.
+
+**3. Android app signing key.** Not created yet; needed before the first Play Store release. Losing it means losing the ability to update a published app — the Play listing would have to be abandoned under a new package name. Let Google Play hold it (**Play App Signing**) so the upload key can be reset if lost; also keep your own offline backup.
+
+**4. USB debugging key.** The RSA key your computer uses to install on a phone over ADB. Low stakes: deleting the authorisation on the phone and re-accepting the prompt re-pairs it. Nothing to back up.
+
+**Map-pack release checklist:**
+
+1. Build the packs and the `manifest.json` (`opentrail-pipeline sign-manifest`).
+2. Verify with `opentrail-pipeline verify-manifest` against the `.pub` file.
+3. Spot-check one pack's SHA-256 from the manifest against a fresh download.
+4. Upload packs + manifest to R2 and the mirror; confirm the URLs return 200.
+5. Install the pack on a test device and confirm the app accepts it.
+
+---
+
+## 8. App Store-Compliant Donation / Support Model
 
 **Zero paywalled features forever** — this is a founding commitment, not a launch promise.
 
@@ -272,7 +299,7 @@ The same `SupportProvider` interface keeps the app binary identical across chann
 
 ---
 
-## 8. Proposed Repository Layout
+## 9. Proposed Repository Layout
 
 ```
 opentrail/
@@ -298,7 +325,7 @@ opentrail/
 
 ---
 
-## 9. Alternatives & Tradeoffs
+## 10. Alternatives & Tradeoffs
 
 | Decision | Chosen | Rejected / deferred | Why |
 |---|---|---|---|
@@ -309,9 +336,9 @@ opentrail/
 
 ---
 
-## 10. Risks & Failure Modes
+## 11. Risks & Failure Modes
 
-- **Security/privacy leaks** — the highest-severity class. Controls: no telemetry SDKs ever (even "helpful" ones like crash reporters with location), SQLCipher + hardware key wrapping, backups disabled, privacy trim gate mandatory, 5 km API rounding, mitmproxy + sandbox audits (§11).
+- **Security/privacy leaks** — the highest-severity class. Controls: no telemetry SDKs ever (even "helpful" ones like crash reporters with location), SQLCipher + hardware key wrapping, backups disabled, privacy trim gate mandatory, 5 km API rounding, mitmproxy + sandbox audits (§13).
 - **Satellite imagery TOS traps** — the tempting sources (Esri/Google/Bing) forbid offline caching. Hard rule: NAIP and Sentinel-2 Cloudless only (§3.5); licenses reviewed per pack release.
 - **Static public-land regulation staleness** — cached rules can be outdated exactly when fire restrictions change. Controls: ruleset versioning + build dates shown, prominent **deep links to official live agency bulletins**, and a general outdoor-safety disclaimer: OpenTrail is an aid, not an authority; verify closures and restrictions with the land agency before you go.
 - **OEM background killers** — aggressive Android vendors kill foreground services. Controls: type-`location` foreground service with a persistent notification, battery-optimization exemption onboarding flow, work-manager resumption, and documented per-OEM guidance.
@@ -319,18 +346,18 @@ opentrail/
 
 ---
 
-## 11. Phased Implementation Order
+## 12. Phased Implementation Order
 
 - **Phase 0 — Foundations:** repo, license, CI; `opentrail-core` skeleton with `TrailRouter` trait; Flutter app shell with MapLibre rendering a single test PMTiles pack; pipeline runs one small region end-to-end.
 - **Phase 1 — Offline core:** full monthly pipeline (vector, lands, DEM, satellite); regional `.otg` trail graphs; SQLCipher vault; offline map + trail catalog + tap-to-inspect public land.
 - **Phase 2 — Navigation:** native bridges (Swift + Kotlin) with Ferrostar; background tracking, snapping, off-route hysteresis, turn alerts; baro/DEM fusion; stationary gating; backcountry radio silence mode.
 - **Phase 3 — Outdoors data:** agency API integrations (weather, radar, snow, SNOTEL) with offline caching + timestamp warnings; SPA + DEM ridge-shadow sun engine; GPX import/export with sanitization; privacy trim gate.
 - **Phase 4 — Community & distribution:** R2 + signed manifest + mirrors; F-Droid/direct-APK channels; cosmetic supporter IAP; Workers/D1 backend for public routes, condition tags, effort votes, duration distributions; nightly snapshot exports.
-- **Phase 5 — Hardening & scale:** full test-plan execution (§12); per-OEM battery hardening; multi-region pack growth; mountain-bike/cyclist profile groundwork (the Valhalla `TrailRouter` evaluation point).
+- **Phase 5 — Hardening & scale:** full test-plan execution (§13); per-OEM battery hardening; multi-region pack growth; mountain-bike/cyclist profile groundwork (the Valhalla `TrailRouter` evaluation point).
 
 ---
 
-## 12. Comprehensive Test Plan
+## 13. Comprehensive Test Plan
 
 - **Rust spatial/crypto unit tests:** every `opentrail-core` module (snapping, fusion, SPA, GPX sanitize) has exhaustive unit tests, plus **fuzz tests with `cargo-fuzz`** on all parsers (GPX, GeoJSON, PMTiles reads) targeting panics/OOMs/XXE.
 - **Deterministic noisy-GPS replay harness:** recorded real-world GPS logs replayed with injected noise, canopy dropout, and drift through the native bridge + Ferrostar; assertions on snap accuracy, off-route alert timing, and hysteresis stability are fully reproducible in CI.
