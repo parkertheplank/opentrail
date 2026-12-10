@@ -51,10 +51,17 @@ class OfflineFirstBanner extends StatelessWidget {
       children: [
         Icon(Icons.wifi_off, size: 16, color: theme.colorScheme.primary),
         const SizedBox(width: 6),
-        Text(
-          'Offline-first · Zero telemetry',
-          style: theme.textTheme.labelMedium
-              ?.copyWith(fontWeight: FontWeight.w600),
+        // Flexible instead of plain Text: inside a tight slot (a narrow
+        // phone next to the pack badge) the label shrinks with an ellipsis
+        // instead of overflowing.
+        Flexible(
+          child: Text(
+            'Offline-first · Zero telemetry',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.labelMedium
+                ?.copyWith(fontWeight: FontWeight.w600),
+          ),
         ),
       ],
     );

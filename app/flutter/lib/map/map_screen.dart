@@ -403,10 +403,15 @@ class _MapScreenState extends State<MapScreen> {
               children: [
                 Padding(
                   padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-                  child: Row(
+                  // Wrap, not Row+Spacer: on a narrow phone the pack badge
+                  // drops to its own line instead of overflowing, and on a
+                  // wide screen the two still sit on one row at the edges.
+                  child: Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    spacing: 8,
                     children: [
                       const OfflineFirstBanner(),
-                      const Spacer(),
                       OfflinePackBadge(state: _badgeState),
                     ],
                   ),
@@ -501,7 +506,14 @@ class OfflinePackBadge extends StatelessWidget {
         children: [
           Icon(state.icon, size: 14, color: colors.primary),
           const SizedBox(width: 4),
-          Text(state.label, style: theme.textTheme.labelSmall),
+          // Flexible: the badge never forces its full label width on a
+          // narrow phone row.
+          Flexible(
+            child: Text(state.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.labelSmall),
+          ),
         ],
       ),
     );
