@@ -3,4 +3,5 @@ analyzer:
     - build/**
     - android/**
     - ios/**
+    - rust_builder/cargokit/**
 include: package:flutter_lints/flutter.yaml

@@ -20,10 +20,17 @@ dependencies:
   url_launcher: ^6.3.3
   crypto: ^3.0.8
   path: ^1.9.1
+  rust_lib_opentrail:
+    path: rust_builder
+  flutter_rust_bridge: 2.13.0
+  freezed_annotation: ^3.1.0
 dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^5.0.0
+  build_runner: ^2.17.1
+  freezed: ^4.0.3
+  ed25519_edwards: ^0.3.2
 
 flutter:
   uses-material-design: true

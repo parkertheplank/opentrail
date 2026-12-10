@@ -1,0 +1,17 @@
+[package]
+name = "rust_lib_opentrail"
+description = "flutter_rust_bridge glue between the OpenTrail Flutter app and opentrail-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+flutter_rust_bridge = "=2.13.0"
+opentrail-core = { path = "../../../core/opentrail-core" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }

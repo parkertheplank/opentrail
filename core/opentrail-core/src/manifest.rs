@@ -13,9 +13,26 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(test, feature = "release-key-test-seam"))]
 use std::sync::Mutex;
 use thiserror::Error;
+
+/// Whether plain `http` mirror URLs are accepted for private-network hosts
+/// (loopback and RFC 1918 ranges). Normally `false`: production mirrors are
+/// always `https`. The binding layer switches this on only when the app was
+/// built with the developer `OPENTRAIL_DEV_HTTP_MIRRORS` flag, so packs can
+/// be hosted on the developer's own machine over the local network during
+/// development. It affects only which mirror URLs a *verified* manifest may
+/// name — signature and checksum verification stay mandatory either way.
+static DEV_HTTP_MIRRORS_ALLOWED: AtomicBool = AtomicBool::new(false);
+
+/// Set by the binding layer at startup when the app runs with the developer
+/// `OPENTRAIL_DEV_HTTP_MIRRORS` dart-define. Passing `false` restores the
+/// default. Not a release-key seam: it carries no key material.
+pub fn set_dev_http_mirrors_allowed(allowed: bool) {
+    DEV_HTTP_MIRRORS_ALLOWED.store(allowed, Ordering::SeqCst);
+}
 
 /// Current manifest format version.
 pub const MANIFEST_FORMAT_VERSION: u32 = 1;
@@ -222,16 +239,59 @@ fn validate_filename(filename: &str) -> Result<(), ManifestError> {
     Ok(())
 }
 
-/// Rejects any URL that is not `https`.
+/// Validates every mirror URL: normally `https` only; with the developer
+/// flag enabled, plain `http` is additionally accepted for private-network
+/// hosts (loopback and RFC 1918), for local pack hosting during development.
 fn ensure_https(urls: &[String]) -> Result<(), ManifestError> {
+    let dev_http = DEV_HTTP_MIRRORS_ALLOWED.load(Ordering::SeqCst);
     for url in urls {
-        if !url.starts_with("https://") {
-            return Err(ManifestError::InvalidEntry(format!(
-                "mirror {url:?} is not an https URL"
-            )));
+        if url.starts_with("https://") {
+            continue;
         }
+        if dev_http && is_private_network_http(url) {
+            continue;
+        }
+        return Err(ManifestError::InvalidEntry(format!(
+            "mirror {url:?} is not an https URL"
+        )));
     }
     Ok(())
+}
+
+/// Whether `url` is an `http://` URL pointing at a private-network host:
+/// loopback (explicitly including `10.0.2.2`, the emulator's host alias) or
+/// an RFC 1918 address. Only literal hosts are checked — a name that
+/// resolves to a private address is not special-cased, so the flag cannot
+/// be widened by DNS tricks.
+fn is_private_network_http(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // Drop an optional userinfo@ and :port suffix.
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(authority);
+    if host.is_empty() {
+        return false;
+    }
+    if host == "localhost" || host == "::1" || host.starts_with("[::1]") {
+        return true;
+    }
+    let octets: Vec<u8> = match host
+        .split('.')
+        .map(|part| part.parse::<u8>())
+        .collect::<Result<Vec<u8>, _>>()
+    {
+        Ok(o) if o.len() == 4 => o,
+        _ => return false,
+    };
+    let (a, b) = (octets[0], octets[1]);
+    // Loopback 127.0.0.0/8, RFC 1918 10/8, 172.16/12, 192.168/16
+    // (10.0.2.2 — the Android emulator's host alias — is inside 10/8).
+    matches!((a, b), (127, _) | (10, _) | (192, 168) | (172, 16..=31))
 }
 
 /// Verifies a signed manifest against `verifying_key`.
@@ -393,6 +453,38 @@ mod tests {
             verify_manifest(&signed, &other.verifying_key()),
             Err(ManifestError::SignatureMismatch)
         ));
+    }
+
+    #[test]
+    fn dev_http_mirrors_only_private_network_hosts() {
+        // Default: plain http is always rejected, even for private hosts.
+        set_dev_http_mirrors_allowed(false);
+        assert!(ensure_https(&["http://192.168.1.20:8000".into()]).is_err());
+        assert!(ensure_https(&["http://localhost:8000".into()]).is_err());
+
+        // With the developer flag, private-network hosts are allowed.
+        set_dev_http_mirrors_allowed(true);
+        assert!(ensure_https(&["http://localhost:8000".into()]).is_ok());
+        assert!(ensure_https(&["http://127.0.0.1:8000".into()]).is_ok());
+        assert!(ensure_https(&["http://10.0.2.2:8000".into()]).is_ok());
+        assert!(ensure_https(&["http://192.168.1.20:8000".into()]).is_ok());
+        assert!(ensure_https(&["http://10.20.30.40".into()]).is_ok());
+        assert!(ensure_https(&["http://172.16.5.5".into()]).is_ok());
+        assert!(ensure_https(&["http://172.31.255.1".into()]).is_ok());
+        // Public and malformed hosts are still rejected, as is https (it is
+        // simply accepted earlier).
+        assert!(ensure_https(&["http://example.com".into()]).is_err());
+        assert!(ensure_https(&["http://172.32.0.1".into()]).is_err());
+        assert!(ensure_https(&["http://172.15.0.1".into()]).is_err());
+        assert!(ensure_https(&["http://11.0.0.1".into()]).is_err());
+        assert!(ensure_https(&["http://192.169.0.1".into()]).is_err());
+        assert!(ensure_https(&["http://192.168.1.999".into()]).is_err());
+        assert!(ensure_https(&["http://local-network-name/".into()]).is_err());
+        assert!(ensure_https(&["https://mirror.example.com".into()]).is_ok());
+
+        // Restoring the flag closes the relaxation again.
+        set_dev_http_mirrors_allowed(false);
+        assert!(ensure_https(&["http://192.168.1.20:8000".into()]).is_err());
     }
 
     #[test]
