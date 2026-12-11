@@ -3,8 +3,8 @@
 /// installed.
 ///
 /// The manifest signature gate is non-negotiable: if no
-/// [ManifestSignatureVerifier] has been injected (the FFI binding to the
-/// Rust core is not built yet), [PackService.fetchSignedManifest] throws
+/// [ManifestSignatureVerifier] has been injected (the Rust-core FFI
+/// verifier failed to load), [PackService.fetchSignedManifest] throws
 /// [SignatureVerifierMissing] and the download flow never starts.
 /// Downloading unsigned data into a pack store that drives offline
 /// navigation would be worse than having no packs at all.
@@ -19,10 +19,62 @@ import 'manifest_signature_verifier.dart';
 import 'pack_downloader.dart';
 import 'pack_manifest.dart';
 import 'pack_store.dart';
+import 'rust_manifest_signature_verifier.dart' show kDevHttpMirrors;
+
+/// Enforces the mirror scheme gate: every mirror must be `https` — except
+/// when this build was made with the developer dart-define for local pack
+/// hosting, which additionally allows plain `http` on private-network
+/// hosts. Signature and checksum verification stay mandatory either way,
+/// and the signed manifest itself must still verify first (the Rust core
+/// applies the same private-host rule).
+///
+/// Throws [PackDownloadException] when a mirror violates the gate.
+void enforceMirrorSchemeGate(
+  Iterable<String> mirrors, {
+  required bool allowDevHttpMirrors,
+  required String filename,
+}) {
+  for (final mirror in mirrors) {
+    final url = Uri.tryParse(mirror);
+    final scheme = url?.scheme;
+    if (scheme == 'https') continue;
+    if (allowDevHttpMirrors && url != null && isPrivateNetworkHttpMirror(url)) {
+      continue;
+    }
+    throw PackDownloadException(
+        'mirror for "$filename" must use https: "$mirror"');
+  }
+}
 
 /// Maximum manifest document size read into memory (a few MB is generous
 /// for a JSON index of regional packs; a larger "manifest" is an attack).
 const int kMaxManifestBytes = 4 * 1024 * 1024;
+
+/// Whether `url` is an `http://` URL pointing at a private-network host:
+/// loopback (including `10.0.2.2`, the Android emulator's host alias) or an
+/// RFC 1918 address. Only literal hosts are checked — a name resolving to a
+/// private address is not special-cased, so the developer flag cannot be
+/// widened by DNS tricks.
+///
+/// Used only when the build sets `--dart-define=OPENTRAIL_DEV_HTTP_MIRRORS=true`
+/// for local pack hosting; see `app/flutter/README.md`.
+bool isPrivateNetworkHttpMirror(Uri url) {
+  if (url.scheme != 'http') return false;
+  final host = url.host;
+  if (host.isEmpty) return false;
+  if (host == 'localhost' || host == '::1' || host == '[::1]') return true;
+  final parts = host.split('.');
+  if (parts.length != 4) return false;
+  final octets = [for (final part in parts) int.tryParse(part)];
+  if (octets.any((o) => o == null || o < 0 || o > 255)) return false;
+  final a = octets[0]!;
+  final b = octets[1]!;
+  // Loopback 127.0.0.0/8 and RFC 1918: 10/8, 172.16/12, 192.168/16.
+  if (a == 127 || a == 10) return true;
+  if (a == 192 && b == 168) return true;
+  if (a == 172 && b >= 16 && b <= 31) return true;
+  return false;
+}
 
 /// Thrown when the pack flow is asked to run without a manifest signature
 /// verifier. This is the "refuse to start" behavior the security model
@@ -75,6 +127,7 @@ class PackService {
     this.signatureVerifier,
     PackDownloader? downloader,
     this.requireHttpsMirrors = true,
+    this.allowDevHttpMirrors = kDevHttpMirrors,
   }) : _downloader = downloader ?? PackDownloader();
 
   final PackStore packStore;
@@ -94,6 +147,13 @@ class PackService {
   /// Tests that serve packs from a loopback http server set this false.
   final bool requireHttpsMirrors;
 
+  /// The build-time developer flag for local pack hosting
+  /// (`OPENTRAIL_DEV_HTTP_MIRRORS`, see `app/flutter/README.md`). When
+  /// true, plain `http` mirrors on private-network hosts are allowed in
+  /// addition to https. Defaults to the compiled dart-define so production
+  /// builds keep strict https; tests inject the value directly.
+  final bool allowDevHttpMirrors;
+
   /// In-flight downloads by filename. A second request for the same pack
   /// joins the running download instead of racing it to the same `.part`
   /// file (two writers to one temp file corrupt each other).
@@ -109,8 +169,8 @@ class PackService {
     if (verifier == null) {
       throw SignatureVerifierMissing(
           'no manifest signature verifier injected; refusing to fetch packs. '
-          'The Ed25519 check runs in the Rust core and is wired through FFI '
-          'in a later round.');
+          'The Ed25519 check runs in the Rust core and is loaded through '
+          'FFI at startup; a null verifier means it failed to load.');
     }
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 15);
@@ -190,17 +250,14 @@ class PackService {
     void Function(PackDownloadProgress progress)? onProgress,
   ) async {
     final entry = verified.entry;
-    // Every mirror must be https (see [requireHttpsMirrors]).
-    final mirrors = entry.mirrors;
     if (requireHttpsMirrors) {
-      for (final mirror in mirrors) {
-        final scheme = Uri.tryParse(mirror)?.scheme;
-        if (scheme != 'https') {
-          throw PackDownloadException(
-              'mirror for "${entry.filename}" must use https: "$mirror"');
-        }
-      }
+      enforceMirrorSchemeGate(
+        entry.mirrors,
+        allowDevHttpMirrors: allowDevHttpMirrors,
+        filename: entry.filename,
+      );
     }
+    final mirrors = entry.mirrors;
     final file = await _downloader.download(
       urlFor: (mirrorBase) => entry.urlOnMirror(mirrorBase),
       mirrorBaseUrls: mirrors,
