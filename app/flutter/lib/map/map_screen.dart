@@ -15,6 +15,7 @@ import '../lands/land_regulations_sheet.dart';
 import '../lands/maplibre_feature_query.dart';
 import '../packs/app_pack_context.dart';
 import '../packs/pack_store.dart';
+import '../packs/packs_sheet.dart';
 import '../main.dart' show OfflineFirstBanner;
 
 /// The style URL for the topo vector basemap (demo tiles until our own
@@ -190,10 +191,7 @@ class _MapScreenState extends State<MapScreen> {
 
   /// Style options with the current pack gating applied.
   List<MapStyleOption> get _styleOptions => [
-        const MapStyleOption(
-          label: 'Topo Vector',
-          styleUrl: kTopoStyleUrl,
-        ),
+        const MapStyleOption(label: 'Topo Vector', styleUrl: kTopoStyleUrl),
         MapStyleOption(
           label: 'Public Lands Overlay',
           // The overlay keeps the topo basemap and adds the PMTiles source
@@ -220,8 +218,10 @@ class _MapScreenState extends State<MapScreen> {
   /// Arms the style-load watchdog for the current (or upcoming) style.
   void _startStyleLoadWatchdog() {
     _styleLoadWatchdog?.cancel();
-    _styleLoadWatchdog =
-        Timer(kStyleLoadWatchdogTimeout, _onStyleLoadWatchdogFired);
+    _styleLoadWatchdog = Timer(
+      kStyleLoadWatchdogTimeout,
+      _onStyleLoadWatchdogFired,
+    );
   }
 
   void _onStyleLoadWatchdogFired() {
@@ -271,12 +271,15 @@ class _MapScreenState extends State<MapScreen> {
   void _onStyleSelected(int index) {
     final option = _styleOptions[index];
     if (!option.enabled) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-        content:
-            Text('Public-lands overlay pack is not installed, so this style is '
-                'not available yet.'),
-        duration: Duration(seconds: 2),
-      ));
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Public-lands overlay pack is not installed, so this style is '
+            'not available yet.',
+          ),
+          duration: Duration(seconds: 2),
+        ),
+      );
       return;
     }
     setState(() => _styleIndex = index);
@@ -320,19 +323,13 @@ class _MapScreenState extends State<MapScreen> {
       await controller.addLayer(
         kPublicLandsSourceId,
         kPublicLandsLayerId,
-        const FillLayerProperties(
-          fillColor: '#4d7c4f',
-          fillOpacity: 0.35,
-        ),
+        const FillLayerProperties(fillColor: '#4d7c4f', fillOpacity: 0.35),
         sourceLayer: kPublicLandsSourceLayer,
       );
       await controller.addLayer(
         kPublicLandsSourceId,
         kPublicLandsOutlineLayerId,
-        const LineLayerProperties(
-          lineColor: '#2E6B34',
-          lineWidth: 1.5,
-        ),
+        const LineLayerProperties(lineColor: '#2E6B34', lineWidth: 1.5),
         sourceLayer: kPublicLandsSourceLayer,
       );
       if (!mounted) return;
@@ -437,14 +434,30 @@ class _MapScreenState extends State<MapScreen> {
       );
     } on CatalogException {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text('Trail catalog is not installed. Install a regional '
-              'pack that includes the catalog to browse trails here.'),
-          duration: Duration(seconds: 3),
-        ));
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Trail catalog is not installed. Install a regional '
+              'pack that includes the catalog to browse trails here.',
+            ),
+            duration: Duration(seconds: 3),
+          ),
+        );
       }
     } finally {
       _catalogOpen = false;
+    }
+  }
+
+  /// Opens the packs sheet so the user can fetch a signed manifest and
+  /// download packs. Refreshes map state afterward so a newly installed
+  /// lands pack makes the overlay available without restarting the app.
+  Future<void> _openPacks() async {
+    final packContext = _packContext;
+    if (packContext == null) return;
+    final changed = await showPacksSheet(context, packContext: packContext);
+    if (changed && mounted) {
+      await _refreshPackState();
     }
   }
 
@@ -462,14 +475,16 @@ class _MapScreenState extends State<MapScreen> {
           LatLng(polyline[i], polyline[i + 1]),
       ];
       if (geometry.length < 2) continue;
-      lines.add(await controller.addLine(
-        LineOptions(
-          geometry: geometry,
-          lineColor: const Color(0xFF2E6B34).toHexStringRGB(),
-          lineWidth: 4.0,
-          lineOpacity: 0.9,
+      lines.add(
+        await controller.addLine(
+          LineOptions(
+            geometry: geometry,
+            lineColor: const Color(0xFF2E6B34).toHexStringRGB(),
+            lineWidth: 4.0,
+            lineOpacity: 0.9,
+          ),
         ),
-      ));
+      );
     }
     _activeRouteLines = lines;
     for (final old in previous) {
@@ -509,7 +524,15 @@ class _MapScreenState extends State<MapScreen> {
                     spacing: 8,
                     children: [
                       const OfflineFirstBanner(),
-                      OfflinePackBadge(state: _badgeState),
+                      Semantics(
+                        button: true,
+                        label: 'Open packs',
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(20),
+                          onTap: _openPacks,
+                          child: OfflinePackBadge(state: _badgeState),
+                        ),
+                      ),
                     ],
                   ),
                 ),
@@ -540,7 +563,9 @@ class _MapScreenState extends State<MapScreen> {
                     child: Container(
                       width: double.infinity,
                       padding: const EdgeInsets.symmetric(
-                          horizontal: 10, vertical: 5),
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
                       decoration: BoxDecoration(
                         color: theme.colorScheme.surface.withValues(alpha: 0.9),
                         borderRadius: BorderRadius.circular(12),
@@ -560,6 +585,11 @@ class _MapScreenState extends State<MapScreen> {
                         avatar: const Icon(Icons.route, size: 16),
                         label: const Text('Trail catalog'),
                         onPressed: _openTrailCatalog,
+                      ),
+                      ActionChip(
+                        avatar: const Icon(Icons.download, size: 16),
+                        label: const Text('Packs'),
+                        onPressed: _openPacks,
                       ),
                     ],
                   ),
@@ -586,8 +616,9 @@ class _MapScreenState extends State<MapScreen> {
                   Text(
                     '© OpenStreetMap contributors · MapLibre · data & licenses in-app',
                     textAlign: TextAlign.center,
-                    style: theme.textTheme.labelSmall
-                        ?.copyWith(fontStyle: FontStyle.italic),
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      fontStyle: FontStyle.italic,
+                    ),
                   ),
                 ],
               ),
@@ -623,10 +654,12 @@ class OfflinePackBadge extends StatelessWidget {
           // Flexible: the badge never forces its full label width on a
           // narrow phone row.
           Flexible(
-            child: Text(state.label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.labelSmall),
+            child: Text(
+              state.label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.labelSmall,
+            ),
           ),
         ],
       ),
