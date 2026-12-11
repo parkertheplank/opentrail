@@ -56,7 +56,11 @@ enum Command {
         /// Keep only ways any part of which intersects this bounding box
         /// (format: min_lon,min_lat,max_lon,max_lat). Whole ways are kept
         /// (no abrupt trail cut). Omit to include the full extract.
-        #[arg(long, value_name = "MIN_LON,MIN_LAT,MAX_LON,MAX_LAT", allow_hyphen_values = true)]
+        #[arg(
+            long,
+            value_name = "MIN_LON,MIN_LAT,MAX_LON,MAX_LAT",
+            allow_hyphen_values = true
+        )]
         bbox: Option<String>,
     },
     /// Build the offline trail catalog SQLite from an OSM PBF extract.
@@ -73,7 +77,11 @@ enum Command {
         /// Keep only routes any part of which intersects this bounding box
         /// (format: min_lon,min_lat,max_lon,max_lat). Whole routes are kept
         /// (no abrupt trail cut). Omit to include the full extract.
-        #[arg(long, value_name = "MIN_LON,MIN_LAT,MAX_LON,MAX_LAT", allow_hyphen_values = true)]
+        #[arg(
+            long,
+            value_name = "MIN_LON,MIN_LAT,MAX_LON,MAX_LAT",
+            allow_hyphen_values = true
+        )]
         bbox: Option<String>,
     },
     /// Build a Terrarium DEM PMTiles pack from a GeoTIFF.
