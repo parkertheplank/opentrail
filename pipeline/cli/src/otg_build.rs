@@ -87,7 +87,10 @@ pub fn map_sac_scale(sac: Option<&str>) -> SacScale {
 /// Elevation is NOT populated yet: graph nodes carry `ele_m = NaN` and edge
 /// gain/loss stays 0 until the DEM stage of the pipeline is wired in (see the
 /// note on `TrailNode.id` below for the other pending format change).
-pub fn build_otg_from_pbf(path: &Path) -> Result<TrailGraph, Box<dyn std::error::Error>> {
+pub fn build_otg_from_pbf(
+    path: &Path,
+    bbox: Option<opentrail_core::BoundingBox>,
+) -> Result<TrailGraph, Box<dyn std::error::Error>> {
     use osmpbf::{Element, ElementReader};
 
     // Pass 1: walkable ways + referenced node ids.
@@ -137,6 +140,36 @@ pub fn build_otg_from_pbf(path: &Path) -> Result<TrailGraph, Box<dyn std::error:
         _ => {}
     })?;
 
+    let way_intersects_bbox = |way: &WayInfo, bbox: opentrail_core::BoundingBox| -> bool {
+        let mut min_lat = f64::INFINITY;
+        let mut max_lat = f64::NEG_INFINITY;
+        let mut min_lon = f64::INFINITY;
+        let mut max_lon = f64::NEG_INFINITY;
+        let mut any = false;
+        for &r in &way.refs {
+            if let Some(&(lat, lon)) = coords.get(&r) {
+                any = true;
+                min_lat = min_lat.min(lat);
+                max_lat = max_lat.max(lat);
+                min_lon = min_lon.min(lon);
+                max_lon = max_lon.max(lon);
+                // Fast path: a node inside bbox means the way intersects.
+                if bbox.contains(opentrail_core::Coord { lat, lon }) {
+                    return true;
+                }
+            }
+        }
+        if !any {
+            return false;
+        }
+        // Conservative: keep whole way when its node-bounds intersect the bbox.
+        // This also catches segments crossing the box without a node inside.
+        !(max_lat < bbox.min_lat
+            || min_lat > bbox.max_lat
+            || max_lon < bbox.min_lon
+            || min_lon > bbox.max_lon)
+    };
+
     // Assemble edges from consecutive way-node pairs with known coordinates.
     struct RawEdge {
         a: i64,
@@ -148,6 +181,11 @@ pub fn build_otg_from_pbf(path: &Path) -> Result<TrailGraph, Box<dyn std::error:
     let mut raw_edges: Vec<RawEdge> = Vec::new();
     let mut used: HashSet<i64> = HashSet::new();
     for way in &ways {
+        if let Some(bbox) = bbox {
+            if !way_intersects_bbox(way, bbox) {
+                continue;
+            }
+        }
         for pair in way.refs.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             if a == b {

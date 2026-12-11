@@ -6,7 +6,13 @@
 # Requires Docker; nothing else needs to be installed.
 #
 # Usage:
-#   ./pipeline/scripts/build_base.sh --input region.osm.pbf --output out/base.pmtiles
+#   ./pipeline/scripts/build_base.sh --input region.osm.pbf --output out/base.pmtiles \
+#       [--minzoom 0] [--maxzoom 14] [--bounds minLon,minLat,maxLon,maxLat] \
+#       [-- extra-planetiler-args...]
+#
+# Notes:
+#   - Planetiler 0.11.2+ uses --minzoom/--maxzoom (NOT --min-zoom/--max-zoom).
+#   - --bounds order is minLon,minLat,maxLon,maxLat (west,south,east,north).
 #
 # Configuration (env):
 #   PLANETILER_IMAGE   Docker image. Default: ghcr.io/onthegomap/planetiler
@@ -22,16 +28,27 @@ JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:--Xmx4g}"
 SCHEMA_HOST="$(cd "$(dirname "${BASH_SOURCE[0]}")/../planetiler" && pwd)/opentrail-hiking.yml"
 
 usage() {
-  echo "usage: $0 --input <file.osm.pbf> --output <base.pmtiles>" >&2
+  echo "usage: $0 --input <file.osm.pbf> --output <base.pmtiles> [--minzoom N] [--maxzoom N] [--bounds minLon,minLat,maxLon,maxLat] [-- <extra planetiler args>]" >&2
   exit 2
 }
 
 INPUT=""
 OUTPUT=""
+MINZOOM="${MINZOOM:-0}"
+MAXZOOM="${MAXZOOM:-12}"
+BOUNDS=""
+EXTRA_ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --input) INPUT="${2:-}"; shift 2 ;;
     --output) OUTPUT="${2:-}"; shift 2 ;;
+    --minzoom) MINZOOM="${2:-}"; shift 2 ;;
+    --maxzoom) MAXZOOM="${2:-}"; shift 2 ;;
+    --bounds) BOUNDS="${2:-}"; shift 2 ;;
+    --bounds=*) BOUNDS="${1#*=}"; shift ;;
+    --minzoom=*) MINZOOM="${1#*=}"; shift ;;
+    --maxzoom=*) MAXZOOM="${1#*=}"; shift ;;
+    --) shift; EXTRA_ARGS=("$@"); break ;;
     *) usage ;;
   esac
 done
@@ -50,20 +67,33 @@ echo "== Planetiler custom hiking profile -> base.pmtiles =="
 echo "   image: $PLANETILER_IMAGE"
 echo "   input: $INPUT"
 echo "   profile: pipeline/planetiler/opentrail-hiking.yml"
+echo "   minzoom: $MINZOOM maxzoom: $MAXZOOM"
+[ -n "$BOUNDS" ] && echo "   bounds: $BOUNDS"
 
 mkdir -p "$(dirname "$OUTPUT")"
+
+PLANETILER_ARGS=(
+  custom
+  --schema=/opentrail-hiking.yml
+  --osm_path=/data/input.osm.pbf
+  --output=/data/base.pmtiles
+  --minzoom="$MINZOOM"
+  --maxzoom="$MAXZOOM"
+)
+if [ -n "$BOUNDS" ]; then
+  PLANETILER_ARGS+=(--bounds="$BOUNDS")
+fi
+if [ "${#EXTRA_ARGS[@]}" -gt 0 ]; then
+  PLANETILER_ARGS+=("${EXTRA_ARGS[@]}")
+fi
+
 docker run --rm \
   -u "$(id -u):$(id -g)" \
   -e "JAVA_TOOL_OPTIONS=$JAVA_TOOL_OPTIONS" \
   -v "$WORK_DIR":/data \
   -v "$SCHEMA_HOST":/opentrail-hiking.yml:ro \
   "$PLANETILER_IMAGE" \
-  custom \
-  --schema=/opentrail-hiking.yml \
-  --osm_path=/data/input.osm.pbf \
-  --output=/data/base.pmtiles \
-  --min-zoom=0 \
-  --max-zoom=12
+  "${PLANETILER_ARGS[@]}"
 
 mv "$WORK_DIR/base.pmtiles" "$OUTPUT"
 echo "wrote $OUTPUT"

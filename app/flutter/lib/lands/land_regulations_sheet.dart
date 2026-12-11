@@ -127,8 +127,12 @@ class LandRegulationsSheet extends StatelessWidget {
               Row(children: [
                 Icon(Icons.public_off, color: theme.colorScheme.primary),
                 const SizedBox(width: 8),
-                Text('Public lands not installed',
-                    style: theme.textTheme.titleMedium),
+                // Expanded: the title wraps on a narrow phone instead of
+                // overflowing the row.
+                Expanded(
+                  child: Text('Public lands not installed',
+                      style: theme.textTheme.titleMedium),
+                ),
               ]),
               const SizedBox(height: 8),
               Text(outcome.message ?? layerMissingMessage ?? '',

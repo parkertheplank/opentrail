@@ -147,12 +147,10 @@ class _TrailCatalogSheetState extends State<TrailCatalogSheet> {
       children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(20, 14, 20, 4),
-          child: Row(
-            children: [
-              Text('Trails in this area (${routes.length})',
-                  style: theme.textTheme.titleMedium),
-            ],
-          ),
+          // No Row wrapper: the title wraps on narrow phones instead of
+          // overflowing the sheet width.
+          child: Text('Trails in this area (${routes.length})',
+              style: theme.textTheme.titleMedium),
         ),
         Flexible(
           child: ListView.builder(
