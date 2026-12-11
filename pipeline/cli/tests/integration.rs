@@ -1276,3 +1276,212 @@ fn build_dem_rejects_out_of_range_longitude() {
 
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn build_otg_bbox_filters_outside_ways() {
+    let dir = unique_tmp("otg-bbox");
+    // Two disconnected segments: one inside bbox, one far outside.
+    let osm = FixtureOsm {
+        nodes: vec![
+            FixtureNode {
+                id: 1,
+                lat: 40.0,
+                lon: -105.2,
+                tags: vec![],
+            },
+            FixtureNode {
+                id: 2,
+                lat: 40.0,
+                lon: -105.1,
+                tags: vec![],
+            },
+            FixtureNode {
+                id: 3,
+                lat: 41.5,
+                lon: -104.0,
+                tags: vec![],
+            },
+            FixtureNode {
+                id: 4,
+                lat: 41.5,
+                lon: -103.9,
+                tags: vec![],
+            },
+        ],
+        ways: vec![
+            FixtureWay {
+                id: 10,
+                node_ids: vec![1, 2],
+                tags: vec![("highway".into(), "path".into())],
+            },
+            FixtureWay {
+                id: 11,
+                node_ids: vec![3, 4],
+                tags: vec![("highway".into(), "path".into())],
+            },
+        ],
+        relations: vec![],
+    };
+    let pbf = dir.join("in.osm.pbf");
+    opentrail_pipeline::pbf_fixture::write_osm_pbf(&pbf, &osm).unwrap();
+    let out = dir.join("out.otg");
+    let (code, stdout, stderr) = run(&[
+        "build-otg",
+        "--input",
+        pbf.to_str().unwrap(),
+        "--output",
+        out.to_str().unwrap(),
+        "--bbox",
+        "-106.05,39.85,-104.98,40.65",
+    ]);
+    assert_eq!(code, 0, "build-otg bbox failed: {stdout}{stderr}");
+    let bytes = fs::read(&out).unwrap();
+    let graph = TrailGraph::deserialize_otg(&bytes).unwrap();
+    assert_eq!(graph.node_count(), 2, "only inside way kept");
+    assert_eq!(graph.edge_count(), 1);
+    // outside way node must not exist
+    assert!(graph.nodes().iter().all(|n| n.lat < 41.0));
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn build_otg_bbox_keeps_whole_way_when_crossing_edge() {
+    let dir = unique_tmp("otg-bbox-cross");
+    // Way crosses bbox boundary: one node inside, one outside -> keep whole way.
+    let osm = FixtureOsm {
+        nodes: vec![
+            FixtureNode {
+                id: 1,
+                lat: 40.0,
+                lon: -105.0,
+                tags: vec![],
+            }, // inside
+            FixtureNode {
+                id: 2,
+                lat: 40.0,
+                lon: -104.0,
+                tags: vec![],
+            }, // outside east
+        ],
+        ways: vec![FixtureWay {
+            id: 10,
+            node_ids: vec![1, 2],
+            tags: vec![("highway".into(), "path".into())],
+        }],
+        relations: vec![],
+    };
+    let pbf = dir.join("in.osm.pbf");
+    opentrail_pipeline::pbf_fixture::write_osm_pbf(&pbf, &osm).unwrap();
+    let out = dir.join("out.otg");
+    let (code, stdout, stderr) = run(&[
+        "build-otg",
+        "--input",
+        pbf.to_str().unwrap(),
+        "--output",
+        out.to_str().unwrap(),
+        "--bbox",
+        "-106.05,39.85,-104.98,40.65",
+    ]);
+    assert_eq!(code, 0, "build-otg bbox crossing failed: {stdout}{stderr}");
+    let graph = TrailGraph::deserialize_otg(&fs::read(&out).unwrap()).unwrap();
+    assert_eq!(graph.node_count(), 2, "whole crossing way kept");
+    assert_eq!(graph.edge_count(), 1);
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn build_catalog_bbox_filters_routes() {
+    let dir = unique_tmp("catalog-bbox");
+    let n = |id: i64, lat: f64, lon: f64| FixtureNode {
+        id,
+        lat,
+        lon,
+        tags: vec![],
+    };
+    let w = |id: i64, node_ids: Vec<i64>| FixtureWay {
+        id,
+        node_ids,
+        tags: vec![("highway".into(), "path".into())],
+    };
+    let r = |id: i64, name: &str, members: Vec<i64>| FixtureRelation {
+        id,
+        tags: vec![
+            ("type".into(), "route".into()),
+            ("route".into(), "hiking".into()),
+            ("name".into(), name.into()),
+        ],
+        way_members: members,
+        relation_members: Vec::new(),
+    };
+    // inside route
+    let mut nodes = vec![
+        n(1, 40.0, -105.20),
+        n(2, 40.0, -105.15),
+        n(3, 40.0, -105.10),
+    ];
+    // outside route
+    nodes.extend([
+        n(11, 41.5, -104.0),
+        n(12, 41.5, -103.95),
+        n(13, 41.5, -103.90),
+    ]);
+    let osm = FixtureOsm {
+        nodes,
+        ways: vec![w(100, vec![1, 2, 3]), w(200, vec![11, 12, 13])],
+        relations: vec![r(1000, "Inside", vec![100]), r(2000, "Outside", vec![200])],
+    };
+    let pbf = dir.join("in.osm.pbf");
+    opentrail_pipeline::pbf_fixture::write_osm_pbf(&pbf, &osm).unwrap();
+    let out = dir.join("catalog.sqlite");
+    let (code, stdout, stderr) = run(&[
+        "build-catalog",
+        "--input",
+        pbf.to_str().unwrap(),
+        "--output",
+        out.to_str().unwrap(),
+        "--min-distance-m",
+        "0",
+        "--bbox",
+        "-106.05,39.85,-104.98,40.65",
+    ]);
+    assert_eq!(code, 0, "build-catalog bbox failed: {stdout}{stderr}");
+    let conn = rusqlite::Connection::open(&out).unwrap();
+    let names: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT name FROM routes ORDER BY name")
+            .unwrap();
+        stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(names, vec!["Inside".to_string()]);
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn inspect_pmtiles_reports_header() {
+    let dir = unique_tmp("inspect-pmtiles");
+    let tif = dir.join("fixture.tif");
+    fixture_geotiff(&tif, 1);
+    let pmtiles_path = dir.join("dem.pmtiles");
+    let (code, stdout, stderr) = run(&[
+        "build-dem",
+        "--input",
+        tif.to_str().unwrap(),
+        "--output",
+        pmtiles_path.to_str().unwrap(),
+        "--min-zoom",
+        "0",
+        "--max-zoom",
+        "2",
+    ]);
+    assert_eq!(code, 0, "build-dem failed: {stdout}{stderr}");
+    let (code, stdout, stderr) =
+        run(&["inspect-pmtiles", "--input", pmtiles_path.to_str().unwrap()]);
+    assert_eq!(code, 0, "inspect-pmtiles failed: {stdout}{stderr}");
+    assert!(stdout.contains("zoom: 0..=2"), "{stdout}");
+    assert!(stdout.contains("bounds: min_lon="), "{stdout}");
+    assert!(stdout.contains("tile_count(addressed):"), "{stdout}");
+    fs::remove_dir_all(&dir).ok();
+}

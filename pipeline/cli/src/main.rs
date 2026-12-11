@@ -53,6 +53,15 @@ enum Command {
         /// graph (the largest component is always kept). Off by default.
         #[arg(long)]
         prune_islands: Option<usize>,
+        /// Keep only ways any part of which intersects this bounding box
+        /// (format: min_lon,min_lat,max_lon,max_lat). Whole ways are kept
+        /// (no abrupt trail cut). Omit to include the full extract.
+        #[arg(
+            long,
+            value_name = "MIN_LON,MIN_LAT,MAX_LON,MAX_LAT",
+            allow_hyphen_values = true
+        )]
+        bbox: Option<String>,
     },
     /// Build the offline trail catalog SQLite from an OSM PBF extract.
     BuildCatalog {
@@ -65,6 +74,15 @@ enum Command {
         /// Drop routes shorter than this (meters).
         #[arg(long, default_value_t = 500.0)]
         min_distance_m: f64,
+        /// Keep only routes any part of which intersects this bounding box
+        /// (format: min_lon,min_lat,max_lon,max_lat). Whole routes are kept
+        /// (no abrupt trail cut). Omit to include the full extract.
+        #[arg(
+            long,
+            value_name = "MIN_LON,MIN_LAT,MAX_LON,MAX_LAT",
+            allow_hyphen_values = true
+        )]
+        bbox: Option<String>,
     },
     /// Build a Terrarium DEM PMTiles pack from a GeoTIFF.
     ///
@@ -128,6 +146,12 @@ enum Command {
         #[arg(long)]
         public_key: PathBuf,
     },
+    /// Inspect a PMTiles archive (zoom range, bounds, tile count).
+    InspectPmtiles {
+        /// Input `.pmtiles` file.
+        #[arg(long)]
+        input: PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -136,12 +160,14 @@ fn main() -> ExitCode {
             input,
             output,
             prune_islands,
-        } => cmd_build_otg(&input, &output, prune_islands),
+            bbox,
+        } => cmd_build_otg(&input, &output, prune_islands, bbox.as_deref()),
         Command::BuildCatalog {
             input,
             output,
             min_distance_m,
-        } => cmd_build_catalog(&input, &output, min_distance_m),
+            bbox,
+        } => cmd_build_catalog(&input, &output, min_distance_m, bbox.as_deref()),
         Command::BuildDem {
             input,
             output,
@@ -161,6 +187,7 @@ fn main() -> ExitCode {
             manifest,
             public_key,
         } => cmd_verify_manifest(&manifest, &public_key),
+        Command::InspectPmtiles { input } => cmd_inspect_pmtiles(&input),
     }
 }
 
@@ -169,8 +196,17 @@ fn fail(e: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn cmd_build_otg(input: &Path, output: &Path, prune_islands: Option<usize>) -> ExitCode {
-    let graph = match otg_build::build_otg_from_pbf(input) {
+fn cmd_build_otg(
+    input: &Path,
+    output: &Path,
+    prune_islands: Option<usize>,
+    bbox: Option<&str>,
+) -> ExitCode {
+    let bbox = match bbox.map(parse_bbox_arg).transpose() {
+        Ok(b) => b,
+        Err(e) => return fail(e),
+    };
+    let graph = match otg_build::build_otg_from_pbf(input, bbox) {
         Ok(g) => g,
         Err(e) => return fail(e),
     };
@@ -222,11 +258,28 @@ fn write_file_atomically(output: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
 }
 
-fn cmd_build_catalog(input: &Path, output: &Path, min_distance_m: f64) -> ExitCode {
-    match catalog_build::build_catalog(input, output, min_distance_m) {
+fn cmd_build_catalog(
+    input: &Path,
+    output: &Path,
+    min_distance_m: f64,
+    bbox: Option<&str>,
+) -> ExitCode {
+    let bbox = match bbox.map(parse_bbox_arg).transpose() {
+        Ok(b) => b,
+        Err(e) => return fail(e),
+    };
+    match catalog_build::build_catalog(input, output, min_distance_m, bbox) {
         Ok(stats) => {
+            let bbox_note = bbox
+                .map(|b| {
+                    format!(
+                        " bbox=({},{},{},{})",
+                        b.min_lon, b.min_lat, b.max_lon, b.max_lat
+                    )
+                })
+                .unwrap_or_default();
             println!(
-                "catalog: {} hiking relation(s): {} row(s) written, {} unassemblable, {} below {min_distance_m:.0} m",
+                "catalog: {} hiking relation(s): {} row(s) written, {} unassemblable, {} below {min_distance_m:.0} m{bbox_note}",
                 stats.relations_total, stats.routes_written, stats.skipped_unassemblable,
                 stats.skipped_too_short
             );
@@ -235,6 +288,50 @@ fn cmd_build_catalog(input: &Path, output: &Path, min_distance_m: f64) -> ExitCo
         }
         Err(e) => fail(e),
     }
+}
+
+/// Parses a bbox CLI arg: `min_lon,min_lat,max_lon,max_lat`.
+fn parse_bbox_arg(s: &str) -> Result<opentrail_core::BoundingBox, String> {
+    let parts: Vec<&str> = s.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err(format!(
+            "expected bbox as `min_lon,min_lat,max_lon,max_lat`, got `{s}`"
+        ));
+    }
+    let min_lon: f64 = parts[0]
+        .parse()
+        .map_err(|_| format!("bad min_lon `{}`", parts[0]))?;
+    let min_lat: f64 = parts[1]
+        .parse()
+        .map_err(|_| format!("bad min_lat `{}`", parts[1]))?;
+    let max_lon: f64 = parts[2]
+        .parse()
+        .map_err(|_| format!("bad max_lon `{}`", parts[2]))?;
+    let max_lat: f64 = parts[3]
+        .parse()
+        .map_err(|_| format!("bad max_lat `{}`", parts[3]))?;
+    let b = opentrail_core::BoundingBox {
+        min_lat,
+        min_lon,
+        max_lat,
+        max_lon,
+    };
+    let valid = min_lat.is_finite()
+        && min_lon.is_finite()
+        && max_lat.is_finite()
+        && max_lon.is_finite()
+        && (-90.0..=90.0).contains(&min_lat)
+        && (-90.0..=90.0).contains(&max_lat)
+        && (-180.0..=180.0).contains(&min_lon)
+        && (-180.0..=180.0).contains(&max_lon)
+        && min_lat <= max_lat
+        && min_lon <= max_lon;
+    if !valid {
+        return Err(format!(
+            "invalid bbox (check min<=max, lat in [-90,90], lon in [-180,180]): {s}"
+        ));
+    }
+    Ok(b)
 }
 
 fn cmd_build_dem(input: &Path, output: &Path, min_zoom: u8, max_zoom: u8) -> ExitCode {
@@ -392,6 +489,15 @@ fn sha256_file(path: &Path) -> Result<(u64, String), Box<dyn std::error::Error>>
     Ok((size, hex::encode(hasher.finalize())))
 }
 
+fn maybe_enable_dev_http_mirrors() {
+    if std::env::var("OPENTRAIL_DEV_HTTP_MIRRORS").ok().as_deref() == Some("true") {
+        opentrail_core::manifest::set_dev_http_mirrors_allowed(true);
+        eprintln!(
+            "WARNING: OPENTRAIL_DEV_HTTP_MIRRORS=true: allowing unencrypted http:// mirrors on private-network hosts only (local development)."
+        );
+    }
+}
+
 fn cmd_sign_manifest(
     packs_dir: &Path,
     region: &str,
@@ -399,6 +505,7 @@ fn cmd_sign_manifest(
     private_key: &Path,
     output: &Path,
 ) -> ExitCode {
+    maybe_enable_dev_http_mirrors();
     let entries = match fs::read_dir(packs_dir) {
         Ok(rd) => rd,
         Err(e) => return fail(e),
@@ -507,6 +614,7 @@ struct SignedManifestFile {
 }
 
 fn cmd_verify_manifest(manifest_path: &Path, public_key: &Path) -> ExitCode {
+    maybe_enable_dev_http_mirrors();
     let json = match fs::read_to_string(manifest_path) {
         Ok(j) => j,
         Err(e) => return fail(e),
@@ -535,4 +643,33 @@ fn cmd_verify_manifest(manifest_path: &Path, public_key: &Path) -> ExitCode {
         }
         Err(e) => fail(e),
     }
+}
+
+fn cmd_inspect_pmtiles(input: &Path) -> ExitCode {
+    let reader = match pmtiles::PmTilesReader::new_with_path(input) {
+        Ok(r) => r,
+        Err(e) => return fail(format!("reading PMTiles header: {e}")),
+    };
+    let header = reader.get_header();
+    let min_lon = header.min_longitude;
+    let min_lat = header.min_latitude;
+    let max_lon = header.max_longitude;
+    let max_lat = header.max_latitude;
+    let min_zoom = header.min_zoom;
+    let max_zoom = header.max_zoom;
+    let tile_type = header.tile_type;
+    let compression = header.tile_compression;
+    let addressed = header.n_addressed_tiles().map(|n| n.get()).unwrap_or(0);
+    let entries = header.n_tile_entries().map(|n| n.get()).unwrap_or(0);
+    let contents = header.n_tile_contents().map(|n| n.get()).unwrap_or(0);
+
+    println!("file: {}", input.display());
+    println!("tile_type: {tile_type:?}");
+    println!("tile_compression: {compression:?}");
+    println!("zoom: {min_zoom}..={max_zoom}");
+    println!("bounds: min_lon={min_lon}, min_lat={min_lat}, max_lon={max_lon}, max_lat={max_lat}");
+    println!("tile_count(addressed): {addressed}");
+    println!("tile_entries: {entries}");
+    println!("tile_contents(deduped): {contents}");
+    ExitCode::SUCCESS
 }
